@@ -1,0 +1,89 @@
+{
+  "name": "anarchist-banker2",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "cloudflare": {
+    "bindings": {
+      "DB": {
+        "description": "Private D1 database storing household statements, categories, and AI review jobs."
+      },
+      "OAUTH_KV": {
+        "description": "KV namespace for OAuth 2.1 tokens (Claude, ChatGPT, AGY, Muse, Grok), WebAuthn challenges, and Quick Start vault key."
+      },
+      "BETTER_AUTH_SECRET": {
+        "description": "(Optional) Session signing secret (`openssl rand -hex 32`). Auto-managed in OAUTH_KV if omitted."
+      },
+      "VAULT_SECRET": {
+        "description": "(Optional) Dedicated encryption key (`openssl rand -hex 32`) for IBKR, OpenRouter, Firecrawl, and encrypted chats."
+      },
+      "SETUP_CODE": {
+        "description": "(Optional) One-time owner registration code (`openssl rand -hex 32`). Omit for zero-secret 1-click setup."
+      }
+    }
+  },
+  "scripts": {
+    "dev": "node scripts/local.mjs",
+    "build": "vite build",
+    "deploy": "node scripts/deploy.mjs",
+    "check": "tsc --noEmit && eslint . --max-warnings 0",
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "test:e2e": "playwright test",
+    "preview": "wrangler dev --local --config wrangler.local.jsonc",
+    "deploy:check": "node scripts/deploy.mjs --dry-run"
+  },
+  "dependencies": {
+    "@ai-sdk/openai": "4.0.134",
+    "@base-ui/react": "1.9.0",
+    "@bratsos/workflow-engine": "1.0.0-alpha.22",
+    "@cloudflare/workers-oauth-provider": "^1.4.2",
+    "@fontsource-variable/inter": "5.3.2",
+    "@fontsource-variable/onest": "5.3.2",
+    "@json-render/core": "0.24.0",
+    "@json-render/react": "0.24.0",
+    "@noble/hashes": "2.5.0",
+    "@openrouter/ai-sdk-provider": "3.1.0",
+    "@simplewebauthn/browser": "^14.2.0",
+    "@simplewebauthn/server": "^14.2.0",
+    "ai": "7.1.5",
+    "better-auth": "1.7.30",
+    "class-variance-authority": "0.7.1",
+    "clsx": "2.1.1",
+    "csv-parse": "7.0.3",
+    "decimal.js": "10.6.0",
+    "lucide-react": "1.90.0",
+    "markdown-to-jsx": "9.11.0",
+    "pdfjs-dist": "6.5.438",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-qr-code": "2.2.0",
+    "react-router": "8.5.4",
+    "read-excel-file": "9.3.12",
+    "saxes": "6.0.0",
+    "tailwind-merge": "3.7.3",
+    "tailwindcss": "4.3.5",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261210.1",
+    "@eslint/js": "10.0.1",
+    "@playwright/test": "1.66.0",
+    "@tailwindcss/vite": "4.3.5",
+    "@types/node": "26.6.12",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "eslint": "10.17.0",
+    "eslint-plugin-react-hooks": "7.1.1",
+    "globals": "17.15.0",
+    "miniflare": "5.20261208.1",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.75.0",
+    "vite": "8.4.2",
+    "wrangler": "4.173.1"
+  },
+  "packageManager": "pnpm@9.6.0+sha1.65cd48c20dd329b7f455088b6dd17d4d5b6d02e3",
+  "engines": {
+    "node": ">=24"
+  }
+}
