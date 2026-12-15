@@ -2,26 +2,17 @@ import { Toolbar } from "./toolbar.tsx";
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { Link } from "react-router";
-import { ArrowUpRight, ChevronRight, KeyRound, Plug, ShieldCheck, RefreshCw, Trash2 } from "lucide-react";
+import { ArrowUpRight, ChevronRight, KeyRound, Plus, ShieldCheck, RefreshCw } from "lucide-react";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { defaults, features, decisionKeys, decisions, preferences, askName } from "../core/ai.ts";
 import type { Feature, Preferences, Usage, ModelCatalog, Settings } from "../core/ai.ts";
 import type { SearchMode } from "../core/merchants.ts";
 import { link, useBook } from "./book.tsx";
-import {
-  api,
-  errorText,
-  fetchAgentActivity,
-  revokeAiConnection,
-} from "./api.ts";
+import { api, errorText, fetchAgentActivity } from "./api.ts";
 import type { AgentActivityItem } from "./api.ts";
-import {
-  ConnectAiModal,
-  inferProvider,
-  providerLabel,
-  useAiConnections,
-} from "./ai-connect.tsx";
+import { ConnectAiModal, AgentActivity, ConnectedClients, useAiConnections } from "./ai-connect.tsx";
+import { AiProviderLogo, OpenRouterLogo } from "./ai-logos.tsx";
 import { Busy, CopyText, ErrorNotice, Field, Modal, formValue, useAction } from "./ui.tsx";
 
 const tasks = Object.keys(features) as Feature[];
@@ -266,10 +257,9 @@ export function FirecrawlSettings() {
         </span>
       </div>
       <p className="muted">
-        Optional web search for OpenRouter reviews. Connected AI subscriptions (Claude, ChatGPT, AGY) can
-        use their own web search directly without a Firecrawl key.
+        Optional merchant search for OpenRouter reviews. Connected clients can use their own search.
       </p>
-      <Button variant="outline" onClick={() => open("connect")}>
+      <Button className="justify-self-start" variant="outline" onClick={() => open("connect")}>
         <KeyRound /> {firecrawl ? "Replace Firecrawl key" : "Add Firecrawl key"}
       </Button>
       {firecrawl && (
@@ -411,8 +401,6 @@ export function ConnectedAiSettings() {
   const [connectOpen, setConnectOpen] = useState(false);
   const [activity, setActivity] = useState<AgentActivityItem[]>();
   const [activityError, setActivityError] = useState("");
-  const [showAllActivity, setShowAllActivity] = useState(false);
-  const action = useAction();
 
   const loadActivity = useCallback(async () => {
     try {
@@ -441,79 +429,43 @@ export function ConnectedAiSettings() {
     };
   }, [refresh, loadActivity]);
 
-  const visibleActivity = activity ? (showAllActivity ? activity : activity.slice(0, 8)) : [];
-
   return (
     <section className="panel stack" id="ai">
       <div className="split">
         <h2>Connected AI subscriptions</h2>
         <span className="status-badge" data-active={connections.length > 0}>
-          {connections.length > 0
-            ? `${connections.length} connected`
-            : loaded
-              ? "Zero API key"
-              : "Checking…"}
+          {!loaded ? "Checking…" : connections.length ? `${connections.length} connected` : "None connected"}
         </span>
       </div>
-      <p className="muted">
-        Connect your existing Claude, ChatGPT, Antigravity (AGY), Meta Muse, Grok, Claude Code, or Codex
-        subscription over OAuth 2.1 MCP — no OpenRouter API key required.
-      </p>
-      <div className="flex flex-wrap items-center gap-2">
+      {connections.length ? (
+        <ConnectedClients connections={connections} activity={activity} />
+      ) : (
+        <>
+          <div className="ai-providers" aria-label="Supported clients">
+            {(["claude", "chatgpt", "agy", "codex", "muse", "grok"] as const).map((id) => (
+              <span className="icon-well" key={id}>
+                <AiProviderLogo provider={id} size={21} />
+              </span>
+            ))}
+          </div>
+          <p className="muted">
+            Use your existing subscription to ask questions, map statement columns and review expenses. You
+            choose which clients can access the household.
+          </p>
+        </>
+      )}
+      <div className="ai-tools">
         <Button type="button" onClick={() => setConnectOpen(true)}>
-          <Plug />
+          <Plus />
           {connections.length > 0 ? "Connect AI client" : "Connect AI"}
         </Button>
-        <CopyText label="Copy /mcp URL" value={mcpUrl} />
-        <a
-          href={startMdUrl}
-          target="_blank"
-          rel="noreferrer"
-          className="with-icon text-link text-sm ml-auto"
-        >
+        <CopyText label="Copy MCP URL" value={mcpUrl} />
+        <a href={startMdUrl} target="_blank" rel="noopener noreferrer" className="with-icon text-link">
           START.md <ArrowUpRight />
         </a>
       </div>
-
       <ErrorNotice message={connError} />
-      {action.error}
-
-      {connections.length > 0 && (
-        <div>
-          {connections.map((conn) => {
-            const provider = inferProvider(conn);
-            return (
-              <div className="line" key={conn.grantId}>
-                <div className="grow">
-                  <strong>{conn.clientName || providerLabel(provider)}</strong>
-                  <small className="block">
-                    {providerLabel(provider)}
-                    {conn.createdAt ? " · Connected " + shortTime.format(conn.createdAt) : ""}
-                    {conn.scope?.length ? " · " + conn.scope.join(", ") : ""}
-                  </small>
-                </div>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  disabled={action.busy}
-                  onClick={() =>
-                    action.run(async () => {
-                      await revokeAiConnection(conn.grantId);
-                      await refresh();
-                    })
-                  }
-                >
-                  <Trash2 />
-                  Revoke
-                </Button>
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      <div className="stack gap-2 border-t pt-4">
+      <div className="ai-section">
         <div className="split">
           <h3>Agent activity</h3>
           <Button
@@ -525,50 +477,21 @@ export function ConnectedAiSettings() {
               void loadActivity();
             }}
           >
-            <RefreshCw />
-            Refresh
+            <RefreshCw /> Refresh
           </Button>
         </div>
         <ErrorNotice message={activityError} />
         {!activity && !activityError && <Busy>Loading agent activity…</Busy>}
-        {activity && activity.length === 0 && (
-          <small>No external AI tool calls recorded yet. Reads and writes via MCP appear here.</small>
-        )}
-        {visibleActivity.length > 0 && (
-          <div>
-            {visibleActivity.map((item) => (
-              <div className="line" key={item.id}>
-                <div className="grow">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <code className="text-xs font-medium">{item.tool}</code>
-                    <span className="rounded px-1.5 py-0.5 text-[11px] bg-muted text-muted-foreground">
-                      {item.mutated ? "Write" : "Read"}
-                    </span>
-                    {item.clientName && <small>{item.clientName}</small>}
-                  </div>
-                  <small className="block">{item.summary || item.reason}</small>
-                </div>
-                <small className="shrink-0">{shortTime.format(item.createdAt)}</small>
-              </div>
-            ))}
-          </div>
-        )}
-        {activity && activity.length > 8 && (
-          <button
-            type="button"
-            className="text-link text-sm justify-self-start"
-            onClick={() => setShowAllActivity((v) => !v)}
-          >
-            {showAllActivity ? "Show fewer" : `Show all ${activity.length} events`}
-          </button>
-        )}
+        {activity &&
+          (activity.length ? (
+            <AgentActivity items={activity} />
+          ) : (
+            <small>Requests and changes made by connected clients will appear here.</small>
+          ))}
       </div>
-
-      <ConnectAiModal
-        open={connectOpen}
-        onClose={() => setConnectOpen(false)}
-        onConnected={() => void loadActivity()}
-      />
+      {connectOpen && (
+        <ConnectAiModal open onClose={() => setConnectOpen(false)} onConnected={() => void loadActivity()} />
+      )}
     </section>
   );
 }
@@ -581,7 +504,10 @@ function OpenRouterSettings() {
   return (
     <section className="panel stack" id="openrouter">
       <div className="split">
-        <h2>OpenRouter API Key (Optional)</h2>
+        <h2>
+          <OpenRouterLogo size={19} />
+          Direct API key <small>(optional)</small>
+        </h2>
         <span className="status-badge" data-active={!!active}>
           {ai ? active + " of " + tasks.length + " enabled" : "Off"}
         </span>
@@ -599,21 +525,18 @@ function OpenRouterSettings() {
           ))}
         </div>
       ) : (
-        <p className="muted">
-          Optional API-key fallback for in-app calls. Local views and connected AI subscriptions work without
-          an OpenRouter key.
-        </p>
+        <p className="muted">Add an OpenRouter key to run models inside Banker using your own credits.</p>
       )}
-      <Button variant="outline" onClick={() => open("edit")}>
-        <KeyRound />
-        {ai ? "Choose models" : "Add OpenRouter key"}
-      </Button>
-      <div className="split text-sm">
+      <div className="ai-tools">
+        <Button variant="outline" onClick={() => open("edit")}>
+          <KeyRound />
+          {ai ? "Choose models" : "Add OpenRouter key"}
+        </Button>
         <Link to="/usage" className="with-icon text-link">
           AI usage &amp; cost <ChevronRight />
         </Link>
         {ai && (
-          <button className="text-link" onClick={() => open("remove")}>
+          <button className="quiet-remove" onClick={() => open("remove")}>
             Remove key
           </button>
         )}

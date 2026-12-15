@@ -2,7 +2,7 @@ import { Mark } from "./marks.tsx";
 import { Toolbar } from "./toolbar.tsx";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { ArrowRight, Check, Plus, RefreshCw, Sparkles, Undo2, X } from "lucide-react";
+import { ArrowRight, Check, Plus, Undo2, X } from "lucide-react";
 import { Link } from "react-router";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
@@ -10,8 +10,9 @@ import { reviewSize } from "../core/review.ts";
 import type { RecurringCheck } from "../core/review.ts";
 import { decisions } from "../core/ai.ts";
 import { AiHandoffBar, buildPromptForFlow, providerLabel } from "./ai-connect.tsx";
+import type { HandoffProvider } from "./ai-connect.tsx";
 import { api, createAiJob, getAiJob } from "./api.ts";
-import type { AiJob, AiProvider } from "./api.ts";
+import type { AiJob } from "./api.ts";
 import { useBook, link, usePeriod } from "./book.tsx";
 import { Field, Modal, Busy, useAction, formValue } from "./ui.tsx";
 import type { Book, Change, Plan } from "../core/model.ts";
@@ -126,7 +127,9 @@ function buildRecurringCandidates(book: Book, ledger: Ledger): RecurringCandidat
       accounts: [...new Set(sorted.map((r) => r.account))].slice(0, 4),
       sampleDescriptions: [...new Set(sorted.map((r) => anonymizeRecurringText(r.description)))].slice(0, 3),
       firstDate: coreHit?.first ?? dates[0],
-      ...(coreHit ? { coreRecurringId: coreHit.id, typicalCents: coreHit.cents } : { typicalCents: latest.cents }),
+      ...(coreHit
+        ? { coreRecurringId: coreHit.id, typicalCents: coreHit.cents }
+        : { typicalCents: latest.cents }),
     };
   }
 
@@ -134,9 +137,7 @@ function buildRecurringCandidates(book: Book, ledger: Ledger): RecurringCandidat
     if (dismissedIds.has(hit.id)) continue;
     const key = normalizePayeeKey(hit.name);
     if (addedKeys.has(key) || plannedPayees.has(key)) continue;
-    const rows = (byKey.get(key) ?? []).filter(
-      (r) => r.currency === hit.currency && r.cents === hit.cents,
-    );
+    const rows = (byKey.get(key) ?? []).filter((r) => r.currency === hit.currency && r.cents === hit.cents);
     if (!rows.length) continue;
     addedKeys.add(key);
     items.push(toCandidate(hit.name, rows, hit));
@@ -167,10 +168,20 @@ type UndoTarget = Pick<Change, "type" | "id">;
 
 function recurringDecisionKeys(changes: Change[]): Set<string> {
   return new Set(
-    changes
-      .filter((c) => c.type === "plan" || c.type === "dismiss")
-      .map((c) => `${c.type}:${c.id}`),
+    changes.filter((c) => c.type === "plan" || c.type === "dismiss").map((c) => `${c.type}:${c.id}`),
   );
+}
+
+function appliedDecisionKeys(applied: unknown[] | number | undefined) {
+  if (!Array.isArray(applied)) return;
+  const keys = new Set<string>();
+  for (const result of applied) {
+    if (!result || typeof result !== "object") continue;
+    if ("plan_id" in result && typeof result.plan_id === "string") keys.add(`plan:${result.plan_id}`);
+    if ("dismiss_id" in result && typeof result.dismiss_id === "string")
+      keys.add(`dismiss:${result.dismiss_id}`);
+  }
+  return keys;
 }
 
 const frequencies = {
@@ -450,12 +461,14 @@ export default function Planning() {
   );
   const aiCandidates = useMemo(() => buildRecurringCandidates(book, ledger), [book, ledger]);
   const [recurringJob, setRecurringJob] = useState<AiJob | null>(null);
+  const [failed, setFailed] = useState(false);
   const [aiWaiting, setAiWaiting] = useState(false);
   const [aiClient, setAiClient] = useState("Claude");
   const [aiCompleted, setAiCompleted] = useState<{
     tracked?: number;
     ignored?: number;
     processed: number;
+    keys?: Set<string>;
   } | null>(null);
   const [beforeLaunchKeys, setBeforeLaunchKeys] = useState<Set<string> | null>(null);
 
@@ -486,16 +499,19 @@ export default function Planning() {
     const items = candidatesRef.current;
     if (!items.length) return;
     createdFpRef.current = fp;
+    setRecurringJob(null);
+    setFailed(false);
     try {
       const created = await createAiJob({
         kind: "recurring",
         payload: { items },
         returnPath: "/#/plan",
       });
+      if (createdFpRef.current !== fp) return;
       lastProcessedRef.current = created.processedItems;
       setRecurringJob(created);
     } catch {
-      if (createdFpRef.current === fp) createdFpRef.current = "";
+      if (createdFpRef.current === fp) setFailed(true);
     }
   }, []);
 
@@ -526,7 +542,12 @@ export default function Planning() {
         const res = updated.result;
         const tracked = typeof res?.tracked === "number" ? res.tracked : undefined;
         const ignored = typeof res?.ignored === "number" ? res.ignored : undefined;
-        setAiCompleted({ tracked, ignored, processed: updated.processedItems });
+        setAiCompleted({
+          tracked,
+          ignored,
+          processed: updated.processedItems,
+          keys: appliedDecisionKeys(res?.applied),
+        });
         createdFpRef.current = "";
         if (!advanced) await refresh();
       }
@@ -559,23 +580,27 @@ export default function Planning() {
   }, [hasActiveRecurringJob, aiWaiting, pollRecurringJob]);
 
   const aiAddedChanges = useMemo<UndoTarget[]>(() => {
-    if (!beforeLaunchKeys) return [];
+    if (!beforeLaunchKeys || !aiCompleted) return [];
     return book.changes
-      .filter((c) => (c.type === "plan" || c.type === "dismiss") && !beforeLaunchKeys.has(`${c.type}:${c.id}`))
+      .filter((c) => {
+        if (c.type !== "plan" && c.type !== "dismiss") return false;
+        const key = `${c.type}:${c.id}`;
+        return !beforeLaunchKeys.has(key) && (!aiCompleted.keys || aiCompleted.keys.has(key));
+      })
       .map((c) => ({ type: c.type, id: c.id }));
-  }, [book.changes, beforeLaunchKeys]);
+  }, [book.changes, beforeLaunchKeys, aiCompleted]);
 
-  function handleRecurringLaunched(provider: AiProvider | "copy") {
+  function handleRecurringLaunched(provider: HandoffProvider) {
     setAiCompleted(null);
     setBeforeLaunchKeys(recurringDecisionKeys(book.changes));
-    setAiClient(provider === "copy" ? "your AI" : providerLabel(provider));
+    setAiClient(providerLabel(provider));
     setAiWaiting(true);
   }
 
-  const recurringPrompt = useMemo(
-    () => buildPromptForFlow("recurring", { jobId: recurringJob?.id }),
-    [recurringJob?.id],
-  );
+  const preparedId =
+    createdFpRef.current === candidatesFingerprint && recurringJob?.status !== "completed"
+      ? recurringJob?.id
+      : undefined;
   const verdicts = new Map(checks?.map((c) => [c.id, c]));
   const candidates = series.map((s) => {
     const check = model && verdicts.get(s.id);
@@ -588,6 +613,18 @@ export default function Planning() {
   const remaining = candidates.filter((c) => !c.verdict);
   const batch = remaining.slice(0, reviewSize);
   const reviewed = candidates.length - remaining.length;
+  const checkWithRouter =
+    model && batch.length
+      ? () =>
+          void action.run(async () => {
+            const result = await api<RecurringCheck[]>("ai/review", {
+              feature: "recurring",
+              ids: batch.map((s) => s.id),
+            });
+            setChecks((all) => [...(all ?? []), ...result]);
+          })
+      : undefined;
+  const routerLabel = reviewed ? "Check next " + batch.length : "Check recurring payments";
   const suggestions = candidates
     .filter((s) => s.count >= 3 || s.verdict === "likely")
     .sort(
@@ -624,7 +661,10 @@ export default function Planning() {
           <section className="panel stack">
             <div className="split">
               <h2>Recurring bills & income</h2>
-              <Button onClick={() => setEditing(null)}>
+              <Button
+                variant={aiCandidates.length || aiWaiting ? "outline" : "default"}
+                onClick={() => setEditing(null)}
+              >
                 <Plus />
                 Schedule
               </Button>
@@ -729,15 +769,12 @@ export default function Planning() {
               : "Based on repeating payees and fixed-amount series."}
           </p>
           {aiCompleted && (
-            <div
-              className="review-line stack mb-3 border border-[var(--positive)]/35 bg-[var(--positive)]/10"
-              role="status"
-            >
+            <div className="review-confirmation mb-3" role="status">
               <div className="split">
                 <span className="with-icon text-[var(--positive)]">
                   <Check className="size-4" />
                   <strong>
-                    Recurring bills updated from AI
+                    Recurring bills updated
                     {aiCompleted.tracked !== undefined || aiCompleted.ignored !== undefined
                       ? ` (${aiCompleted.tracked ?? 0} tracked, ${aiCompleted.ignored ?? 0} ignored)`
                       : aiCompleted.processed > 0
@@ -773,65 +810,41 @@ export default function Planning() {
             </div>
           )}
           {undoAction.error}
-          {(aiCandidates.length > 0 || (model && series.length > 0)) && (
-            <div className="review-line stack mb-3">
-              <div className="split">
-                <strong className="with-icon">
-                  <Sparkles className="size-4 text-[var(--link)]" />
-                  Detect recurring bills with AI
-                </strong>
-                {aiCandidates.length > 0 && (
-                  <small>
-                    {aiCandidates.length === 1
-                      ? "1 repeating payee"
-                      : `${aiCandidates.length} repeating payees`}
-                  </small>
-                )}
+          {(aiCandidates.length > 0 || aiWaiting || checkWithRouter) && (
+            <div className="plan-review stack">
+              <div>
+                <h3>
+                  {aiCandidates.length === 1
+                    ? "1 repeating payee"
+                    : `${aiCandidates.length || series.length} repeating payees`}
+                </h3>
+                <small>
+                  {model && reviewed
+                    ? `${decisions[model].name} · ${reviewed} checked · ${remaining.length} left`
+                    : "Track regular bills and subscriptions. Ignore everyday spending."}
+                </small>
               </div>
-              <small>
-                {model && reviewed
-                  ? `${decisions[model].name} · ${reviewed} series checked. ${remaining.length} left.`
-                  : "Separates real recurring bills and subscriptions from variable everyday shopping."}
-              </small>
-              {aiWaiting && (
-                <div className="split rounded-lg border bg-background px-3 py-2" role="status">
-                  <Busy>Waiting for {aiClient} to check recurring bills…</Busy>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      type="button"
-                      onClick={() => void pollRecurringJob()}
-                    >
-                      <RefreshCw /> Check now
-                    </Button>
-                    <Button variant="ghost" size="sm" type="button" onClick={() => setAiWaiting(false)}>
-                      Cancel
-                    </Button>
-                  </div>
-                </div>
+              {aiCandidates.length > 0 || aiWaiting ? (
+                <AiHandoffBar
+                  flow="recurring"
+                  prompt={buildPromptForFlow("recurring", { jobId: preparedId })}
+                  jobId={preparedId}
+                  onLaunched={handleRecurringLaunched}
+                  waitingFor={aiWaiting ? aiClient : undefined}
+                  onCheck={() => void pollRecurringJob()}
+                  onCancel={() => setAiWaiting(false)}
+                  failed={failed}
+                  onRetry={() => void prepareRecurringJob(candidatesFingerprint)}
+                  hasOpenRouter={!!model}
+                  onRunOpenRouter={checkWithRouter}
+                  openRouterLabel={routerLabel}
+                  openRouterBusy={action.busy}
+                />
+              ) : (
+                <Button variant="outline" disabled={action.busy} onClick={checkWithRouter}>
+                  {action.busy ? <Busy>Checking…</Busy> : routerLabel}
+                </Button>
               )}
-              <AiHandoffBar
-                flow="recurring"
-                prompt={recurringPrompt}
-                jobId={recurringJob?.id}
-                onLaunched={handleRecurringLaunched}
-                hasOpenRouter={Boolean(model && batch.length > 0)}
-                onRunOpenRouter={
-                  model && batch.length > 0
-                    ? () =>
-                        void action.run(async () => {
-                          const result = await api<RecurringCheck[]>("ai/review", {
-                            feature: "recurring",
-                            ids: batch.map((s) => s.id),
-                          });
-                          setChecks((all) => [...(all ?? []), ...result]);
-                        })
-                    : undefined
-                }
-                openRouterLabel={reviewed ? "Check next " + batch.length : "Check recurring payments"}
-                openRouterBusy={action.busy}
-              />
             </div>
           )}
           {action.error}

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useState } from "react";
 import { HashRouter, Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate } from "react-router";
 import {
   ArrowRightLeft,
@@ -25,14 +25,15 @@ import { Brand, Modal } from "./ui.tsx";
 import { AssistantIcon, SearchLink, Sidebar, setAppearance, useAppearance } from "./toolbar.tsx";
 import { Mark } from "./marks.tsx";
 import Overview, { Transfers } from "./overview.tsx";
-import SettingsPage from "./settings.tsx";
 import Wealth from "./wealth.tsx";
-import Planning from "./plan.tsx";
-import { AiUsage } from "./ai.tsx";
-import Ask from "./ask.tsx";
 import { useConversation } from "./chats.tsx";
-import Transactions from "./activity.tsx";
-import Imports from "./imports.tsx";
+
+const Transactions = lazy(() => import("./activity.tsx"));
+const Imports = lazy(() => import("./imports.tsx"));
+const SettingsPage = lazy(() => import("./settings.tsx"));
+const Planning = lazy(() => import("./plan.tsx"));
+const Ask = lazy(() => import("./ask.tsx"));
+const AiUsage = lazy(async () => ({ default: (await import("./ai.tsx")).AiUsage }));
 
 const pages = [
   { to: "/", name: "Overview", icon: SquareChartGantt, tab: true },
@@ -46,14 +47,29 @@ const pages = [
   { to: "/settings", name: "Settings", icon: Settings },
 ];
 
+// Run after the destination page has mounted, including a first visit to a lazy route.
+function RouteFocus({ selection }: { selection: string | null | false }) {
+  const { pathname, hash } = useLocation();
+  useLayoutEffect(() => {
+    const target = hash && document.getElementById(hash.slice(1));
+    if (target && pathname !== "/settings") {
+      target.scrollIntoView({ block: "center" });
+      if (hash === "#search" || hash === "#import") target.focus();
+    } else document.querySelector(".workspace")?.scrollTo(0, 0);
+  }, [pathname, hash, selection]);
+  return null;
+}
+
 function Frame() {
   const { book, ledger, user, ai, saved = [] } = useBook();
   const conversation = useConversation();
+  const [importScope] = useState(() => new AbortController());
+  useEffect(() => () => importScope.abort(), [importScope]);
   const navigate = useNavigate();
   const [menu, setMenu] = useState(false);
   const [visible, show] = useState(true);
   const { day } = useAppearance();
-  const { pathname, hash, search } = useLocation();
+  const { pathname, search } = useLocation();
   const params = new URLSearchParams(search);
   const date = params.get("period")?.slice(0, 7);
   const period = date && /^\d{4}(-(0[1-9]|1[0-2]))?$/.test(date) ? date : undefined;
@@ -67,13 +83,6 @@ function Frame() {
       ...book.documents.filter((d) => !d.statement.entries.length).map((d) => accountName(d.statement)),
     ]),
   ).sort();
-  useLayoutEffect(() => {
-    const target = hash && document.getElementById(hash.slice(1));
-    if (target && pathname !== "/settings") {
-      target.scrollIntoView({ block: "center" });
-      if (hash === "#search" || hash === "#import") target.focus();
-    } else document.querySelector(".workspace")?.scrollTo(0, 0);
-  }, [pathname, hash, activePin, activeAccount]);
   useEffect(() => {
     function shortcut(e: KeyboardEvent) {
       if (
@@ -197,20 +206,29 @@ function Frame() {
       </aside>
       <main className="workspace">
         <Sidebar value={{ open: visible, toggle: () => show(!visible) }}>
-          <Routes>
-            <Route path="/activity" element={<Transactions />} />
-            <Route path="/settings" element={<SettingsPage />} />
-            <Route path="/wealth" element={<Wealth />} />
-            <Route path="/plan" element={<Planning />} />
-            <Route path="/usage" element={<AiUsage />} />
-            <Route path="/ask" element={<Ask conversation={conversation} />} />
-            <Route path="/files" element={<Imports />} />
-            <Route path="/transfers" element={<Transfers />} />
-            <Route
-              path="*"
-              element={book.documents.length ? <Overview /> : <Navigate replace to="/files" />}
-            />
-          </Routes>
+          <Suspense
+            fallback={
+              <span className="sr-only" role="status">
+                Opening page…
+              </span>
+            }
+          >
+            <RouteFocus selection={activePin || activeAccount} />
+            <Routes>
+              <Route path="/activity" element={<Transactions />} />
+              <Route path="/settings" element={<SettingsPage />} />
+              <Route path="/wealth" element={<Wealth />} />
+              <Route path="/plan" element={<Planning />} />
+              <Route path="/usage" element={<AiUsage />} />
+              <Route path="/ask" element={<Ask conversation={conversation} />} />
+              <Route path="/files" element={<Imports scope={importScope.signal} />} />
+              <Route path="/transfers" element={<Transfers />} />
+              <Route
+                path="*"
+                element={book.documents.length ? <Overview /> : <Navigate replace to="/files" />}
+              />
+            </Routes>
+          </Suspense>
         </Sidebar>
       </main>
       <nav className="bottom" aria-label="Phone">

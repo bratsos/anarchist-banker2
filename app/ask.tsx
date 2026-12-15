@@ -1,21 +1,35 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router";
+import { Menu } from "@base-ui/react/menu";
 import {
   ArrowUp,
   ArrowUpRight,
   ArrowRight,
+  Check,
   CheckCheck,
   ChartNoAxesColumn,
+  ChevronDown,
   ChevronRight,
+  KeyRound,
   Landmark,
+  Settings2,
   ShoppingBasket,
-  Sparkles,
   Plus,
   ArrowLeft,
   Square,
 } from "lucide-react";
-import { Button } from "~/components/ui/button";
-import { AiHandoffBar, buildPromptForFlow } from "./ai-connect.tsx";
+import { Button, buttonVariants } from "~/components/ui/button";
+import {
+  buildPromptForFlow,
+  ConnectAiModal,
+  inferProvider,
+  providerLabel,
+  useAiConnections,
+  useCopy,
+  webClients,
+  webUrls,
+} from "./ai-connect.tsx";
+import { AiProviderLogo } from "./ai-logos.tsx";
 import {
   isMerchantTotal,
   localView,
@@ -151,9 +165,115 @@ const examples = [
   { icon: Landmark, text: "Which stocks do I own?" },
 ];
 
+const clients = ["claude", "chatgpt", "agy", "codex", "muse", "grok"] as const;
+type AskClient = (typeof clients)[number];
+type AskMode = AskClient | "local" | "openrouter";
+
+function shortName(client: AskClient) {
+  return client === "agy" ? "AGY" : client === "muse" ? "Muse" : providerLabel(client);
+}
+
+function ModePicker({
+  mode,
+  select,
+  connected,
+  modelName,
+  disabled,
+}: {
+  mode: AskMode;
+  select: (mode: AskMode) => void;
+  connected: AskClient[];
+  modelName?: string;
+  disabled: boolean;
+}) {
+  const [manage, setManage] = useState(false);
+  const label = mode === "local" ? "Local only" : mode === "openrouter" ? modelName : shortName(mode);
+  const title = mode === "openrouter" ? "OpenRouter · " + modelName : label;
+  return (
+    <>
+      <Menu.Root modal={false}>
+        <Menu.Trigger
+          type="button"
+          className="ask-mode"
+          disabled={disabled}
+          aria-label={"Choose where to ask, " + title}
+          title={title}
+        >
+          {mode === "local" ? <AssistantIcon /> : <AiProviderLogo provider={mode} size={16} />}
+          <span>{label}</span>
+          <ChevronDown aria-hidden />
+        </Menu.Trigger>
+        <Menu.Portal>
+          <Menu.Positioner
+            className="ai-positioner ask-positioner"
+            side="top"
+            align="start"
+            sideOffset={8}
+            collisionPadding={10}
+          >
+            <Menu.Popup className="ai-menu ask-menu" aria-label="Where to ask">
+              <Menu.RadioGroup value={mode} onValueChange={select}>
+                {clients.map((client) => (
+                  <Menu.RadioItem key={client} value={client} closeOnClick>
+                    <AiProviderLogo provider={client} />
+                    {client === "agy" ? "Antigravity (AGY)" : providerLabel(client)}
+                    {connected.includes(client) && <small className="ask-connected">Connected</small>}
+                    <Menu.RadioItemIndicator className="mode-check">
+                      <Check />
+                    </Menu.RadioItemIndicator>
+                  </Menu.RadioItem>
+                ))}
+                <Menu.Separator />
+                <Menu.RadioItem value="local" closeOnClick>
+                  <AssistantIcon /> Local only
+                  <Menu.RadioItemIndicator className="mode-check">
+                    <Check />
+                  </Menu.RadioItemIndicator>
+                </Menu.RadioItem>
+                {modelName && (
+                  <Menu.RadioItem value="openrouter" closeOnClick>
+                    <AiProviderLogo provider="openrouter" />
+                    <span className="ask-model">
+                      OpenRouter<small>{modelName}</small>
+                    </span>
+                    <Menu.RadioItemIndicator className="mode-check">
+                      <Check />
+                    </Menu.RadioItemIndicator>
+                  </Menu.RadioItem>
+                )}
+              </Menu.RadioGroup>
+              <Menu.Separator />
+              <Menu.Item onClick={() => setManage(true)}>
+                <Settings2 /> Manage AI connections…
+              </Menu.Item>
+              <Menu.LinkItem render={<Link to="/settings#ai" />} closeOnClick>
+                <KeyRound /> OpenRouter API key…
+              </Menu.LinkItem>
+            </Menu.Popup>
+          </Menu.Positioner>
+        </Menu.Portal>
+      </Menu.Root>
+      {manage && <ConnectAiModal open onClose={() => setManage(false)} />}
+    </>
+  );
+}
+
+function askPrompt(question: string) {
+  return buildPromptForFlow("ask", { question });
+}
+
 export default function Ask({ conversation }: { conversation: ReturnType<typeof useConversation> }) {
   const context = useBook();
-  const model = context.ai?.ask;
+  const { connections } = useAiConnections();
+  const connected = connections.map(inferProvider).filter((client) => client !== "other");
+  const [selection, select] = useState<AskMode>();
+  const modelName = context.ai?.ask ? askName(context.ai) || context.ai.ask : undefined;
+  const defaultMode = modelName ? "openrouter" : (connected[0] ?? "local");
+  const mode = selection === "openrouter" && !modelName ? defaultMode : (selection ?? defaultMode);
+  const model = mode === "openrouter" ? context.ai?.ask : null;
+  const web = webClients.find((client) => client === mode);
+  const cli = mode === "agy" || mode === "codex" ? mode : undefined;
+  const clipboard = useCopy();
   const { chat, save, resuming, saving, retry } = conversation;
   const history = chat?.turns ?? [];
   const { picker, period } = usePeriod(false, history.at(-1)?.period);
@@ -175,6 +295,7 @@ export default function Ask({ conversation }: { conversation: ReturnType<typeof 
     if (last && last.period !== period) setParams({ period: last.period }, { replace: true });
     issue("");
     write("");
+    clipboard.reset();
     field.current?.focus();
   }
   function revise(item: PresentedView, view: View) {
@@ -203,11 +324,12 @@ export default function Ask({ conversation }: { conversation: ReturnType<typeof 
   }, [question]);
   const sending = !!pending;
   const locked = sending || saving || resuming || !!retry;
-  const handoffQuestion = question.trim() || history.at(-1)?.question || undefined;
-  const askHandoffPrompt = useMemo(
-    () => buildPromptForFlow("ask", { question: handoffQuestion }),
-    [handoffQuestion],
-  );
+  function send(value: string) {
+    if (sending || resuming) return;
+    if (web) window.open(webUrls[web](askPrompt(value)), "_blank", "noopener,noreferrer");
+    else if (cli) void clipboard.copy(askPrompt(value));
+    else void ask(value);
+  }
   useLayoutEffect(() => {
     const el = conversationRef.current;
     if (!el) return;
@@ -362,27 +484,31 @@ export default function Ask({ conversation }: { conversation: ReturnType<typeof 
         ) : welcome ? (
           <div className="ask-empty">
             <AssistantIcon />
-            <h2>{model ? "Ask about your money" : "Explore your finances"}</h2>
+            <h2>Explore your finances</h2>
             <div className="examples">
-              {examples.map(({ icon: Icon, text }) => (
-                <button key={text} onClick={() => ask(text)}>
-                  <Icon />
-                  <span>{text}</span>
-                  <ArrowUpRight />
-                </button>
-              ))}
-            </div>
-            <div className="mt-6 stack gap-2">
-              <strong className="with-icon text-sm">
-                <Sparkles className="size-4 text-[var(--link)]" />
-                Ask with your AI subscription
-              </strong>
-              <small>
-                {question.trim()
-                  ? "Jump straight into Claude, ChatGPT, Antigravity, Muse, or Grok with your typed question and live Banker views."
-                  : "Type any question below or open an instant household brief with live interactive charts — no OpenRouter API key needed."}
-              </small>
-              <AiHandoffBar flow="ask" prompt={askHandoffPrompt} hasOpenRouter={Boolean(model)} />
+              {examples.map(({ icon: Icon, text }) => {
+                const row = (
+                  <>
+                    <Icon />
+                    <span>{text}</span>
+                    <ArrowUpRight />
+                  </>
+                );
+                return web ? (
+                  <a
+                    key={text}
+                    href={webUrls[web](askPrompt(text))}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    {row}
+                  </a>
+                ) : (
+                  <button key={text} type="button" onClick={() => send(text)}>
+                    {row}
+                  </button>
+                );
+              })}
             </div>
           </div>
         ) : full ? (
@@ -433,20 +559,6 @@ export default function Ask({ conversation }: { conversation: ReturnType<typeof 
                     {turn.plan.calls.map((call, j) => (
                       <ResultCard key={j} result={runTool(call, context, turn.period)} />
                     ))}
-                    {turn.plan.calls[0]?.tool === "unknown" && (
-                      <div className="review-line stack">
-                        <small>
-                          Want frontier reasoning &amp; interactive charts for this question? Open it in your
-                          connected AI:
-                        </small>
-                        <AiHandoffBar
-                          flow="ask"
-                          prompt={buildPromptForFlow("ask", { question: turn.question })}
-                          hasOpenRouter={Boolean(model)}
-                          compact
-                        />
-                      </div>
-                    )}
                   </>
                 )}
                 {turn.type === "answer" &&
@@ -502,11 +614,23 @@ export default function Ask({ conversation }: { conversation: ReturnType<typeof 
             )}
           </div>
         )}
+        {cli && (
+          <div className="ask-feedback" role="status">
+            {clipboard.feedback === "copied" &&
+              `Copied prompt for ${providerLabel(cli)} — paste into your session.`}
+          </div>
+        )}
+        {cli && clipboard.manualText && (
+          <label className="field ask-manual">
+            Copy this prompt into {providerLabel(cli)}
+            <textarea readOnly value={clipboard.manualText} onFocus={(e) => e.target.select()} />
+          </label>
+        )}
         <form
           className="composer"
           onSubmit={(e) => {
             e.preventDefault();
-            void ask(question);
+            send(question);
           }}
         >
           <textarea
@@ -517,26 +641,35 @@ export default function Ask({ conversation }: { conversation: ReturnType<typeof 
             maxLength={1200}
             readOnly={sending || resuming}
             placeholder={
-              previousView ? "Ask a follow-up…" : model ? "Ask Banker…" : "Ask about your records…"
+              previousView
+                ? "Ask a follow-up…"
+                : web || cli || model
+                  ? "Ask about your finances…"
+                  : "Ask about your records…"
             }
-            onChange={(e) => write(e.target.value)}
+            onChange={(e) => {
+              write(e.target.value);
+              if (clipboard.feedback) clipboard.reset();
+            }}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
-                e.currentTarget.form?.requestSubmit();
+                send(e.currentTarget.value);
               }
             }}
           />
-          <div className="split">
-            <Link
-              className="with-icon"
-              to="/settings#ai"
-              title={model ? "Assistant settings" : "Enable AI in Settings"}
-            >
-              <AssistantIcon />
-              <span>{model && context.ai ? askName(context.ai) : "AI off"}</span>
-              <ChevronRight />
-            </Link>
+          <div className="ask-actions">
+            <ModePicker
+              mode={mode}
+              modelName={modelName}
+              connected={connected}
+              disabled={sending || resuming}
+              select={(choice) => {
+                select(choice);
+                clipboard.reset();
+                issue("");
+              }}
+            />
             {model && (
               <Link className="cost-link" to="/usage">
                 AI usage
@@ -545,6 +678,7 @@ export default function Ask({ conversation }: { conversation: ReturnType<typeof 
             {pending ? (
               <Button
                 key="stop"
+                className="ask-send"
                 type="button"
                 size="icon"
                 aria-label="Stop"
@@ -555,9 +689,33 @@ export default function Ask({ conversation }: { conversation: ReturnType<typeof 
               >
                 <Square />
               </Button>
+            ) : web ? (
+              <a
+                data-slot="button"
+                className={buttonVariants({ size: "sm", className: "ask-launch" })}
+                href={webUrls[web](askPrompt(question))}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <AiProviderLogo provider={web} tone="current" />
+                Open in {shortName(web)}
+                <ArrowUpRight />
+              </a>
+            ) : cli ? (
+              <Button type="submit" size="sm" className="ask-launch" disabled={resuming}>
+                <AiProviderLogo provider={cli} tone="current" />
+                {clipboard.feedback === "copied" ? (
+                  <>
+                    Copied <Check />
+                  </>
+                ) : (
+                  "Copy for " + shortName(cli)
+                )}
+              </Button>
             ) : (
               <Button
                 key="send"
+                className="ask-send"
                 type="submit"
                 size="icon"
                 aria-label="Send question"
@@ -568,15 +726,6 @@ export default function Ask({ conversation }: { conversation: ReturnType<typeof 
             )}
           </div>
         </form>
-        {!welcome && !full && (
-          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
-            <small className="with-icon">
-              <Sparkles className="size-3.5 text-[var(--link)]" />
-              {question.trim() ? "Ask in connected AI:" : "Continue in connected AI:"}
-            </small>
-            <AiHandoffBar flow="ask" prompt={askHandoffPrompt} hasOpenRouter={Boolean(model)} compact />
-          </div>
-        )}
       </div>
     </div>
   );

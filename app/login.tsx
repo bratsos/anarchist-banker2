@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { FormEvent } from "react";
 import { browserSupportsWebAuthn } from "@simplewebauthn/browser";
-import { ArrowRight, CheckCircle2, Fingerprint, KeyRound, RefreshCw, Shield } from "lucide-react";
+import { ArrowRight, CheckCircle2, Fingerprint, KeyRound, RefreshCw } from "lucide-react";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import {
@@ -17,6 +17,7 @@ import {
 } from "./api.ts";
 import type { Session, VaultMode } from "./api.ts";
 import { Brand, Busy, CopyText, Field, ErrorNotice, formValue } from "./ui.tsx";
+import { VaultPicker } from "./vault-picker.tsx";
 import { Install } from "./install.tsx";
 
 type Stage = "login" | "create" | "passkey" | "code" | "recover" | "join";
@@ -39,34 +40,6 @@ if (token.has("setup") || token.has("join")) {
 const invite = token.get("join") ?? "";
 const setupToken = token.get("setup") ?? "";
 
-const VAULT_OPTIONS: {
-  mode: VaultMode;
-  title: string;
-  badge?: string;
-  summary: string;
-}[] = [
-  {
-    mode: "kv",
-    title: "Quick Start (Cloudflare KV)",
-    badge: "Recommended",
-    summary:
-      "Auto-managed encryption key stored in Cloudflare KV, separate from D1. Works immediately with 1-click deploy and supports daily automated IBKR sync.",
-  },
-  {
-    mode: "env",
-    title: "Cloudflare Worker Secret (Hardened)",
-    summary:
-      "You set your own 32-byte VAULT_SECRET in Cloudflare Worker Secrets. Supports daily automated IBKR sync.",
-  },
-  {
-    mode: "user",
-    title: "User-Held Vault Key",
-    badge: "Zero cloud storage",
-    summary:
-      "Never stored on Cloudflare — saved only in your password manager (1Password / Passkeys). All MCP financial tools and manual IBKR refreshes work; unattended daily IBKR cron requires a Cloudflare-held key.",
-  },
-];
-
 function webauthnErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof Error && (error.name === "NotAllowedError" || error.name === "AbortError")) {
     return fallback;
@@ -84,6 +57,7 @@ export function Login({ session, refresh }: { session: Session; refresh: () => P
   const [step, setStage] = useState<Stage>(setup || invite ? "create" : "login");
   const stage = user?.verified ? "join" : step;
   const [pending, setPending] = useState(false);
+  const [usingPasskey, setUsingPasskey] = useState(false);
   const [problem, setProblem] = useState("");
   const [joined, setJoined] = useState(false);
   const [code, setCode] = useState(invite || (setup ? setupToken : ""));
@@ -107,11 +81,13 @@ export function Login({ session, refresh }: { session: Session; refresh: () => P
     setProblem("");
     setPending(true);
     try {
+      setUsingPasskey(true);
       await signInWithPasskey();
       await refresh();
     } catch (error) {
       setProblem(webauthnErrorMessage(error, "Passkey sign-in was cancelled."));
     } finally {
+      setUsingPasskey(false);
       setPending(false);
     }
   }
@@ -221,13 +197,12 @@ export function Login({ session, refresh }: { session: Session; refresh: () => P
   }
 
   const showCodeField =
-    (registering &&
-      ((setup && setupCodeRequired && !setupToken) || (!setup && !invite))) ||
+    (registering && ((setup && setupCodeRequired && !setupToken) || (!setup && !invite))) ||
     (stage === "join" && !invite);
 
   return (
     <main className="welcome">
-      <section style={registering && setup ? { width: "min(100%, 490px)" } : undefined}>
+      <section className={registering && setup ? "first-run" : undefined}>
         <Brand />
         <form className="stack login" onSubmit={submit}>
           <div>
@@ -246,31 +221,6 @@ export function Login({ session, refresh }: { session: Session; refresh: () => P
                 ? "Confirm that you want to rejoin this household."
                 : "Open a new invitation from the owner or enter its code."}
             </p>
-          )}
-
-          {stage === "login" && supportsPasskey && (
-            <>
-              <Button
-                type="button"
-                size="lg"
-                disabled={pending}
-                onClick={() => void handlePasskeySignIn()}
-              >
-                {pending ? (
-                  <Busy>Waiting for passkey…</Busy>
-                ) : (
-                  <>
-                    <Fingerprint />
-                    Sign in with Passkey
-                  </>
-                )}
-              </Button>
-              <div className="flex items-center gap-3 text-xs text-muted-foreground">
-                <span className="h-px flex-1 bg-border" />
-                <span>or continue with email</span>
-                <span className="h-px flex-1 bg-border" />
-              </div>
-            </>
           )}
 
           {stage === "passkey" && (
@@ -362,49 +312,10 @@ export function Login({ session, refresh }: { session: Session; refresh: () => P
           )}
 
           {registering && setup && (
-            <fieldset className="stack gap-2.5 border-t pt-4">
-              <legend className="text-sm font-medium flex items-center gap-1.5 mb-2">
-                <Shield className="size-4 text-muted-foreground" />
-                Vault encryption for saved credentials
-              </legend>
-              <div className="stack gap-2">
-                {VAULT_OPTIONS.map((option) => {
-                  const active = vaultMode === option.mode;
-                  return (
-                    <label
-                      key={option.mode}
-                      className={`block cursor-pointer rounded-lg border p-3 transition-colors ${
-                        active ? "border-ring bg-muted/60" : "border-border hover:bg-muted/30"
-                      }`}
-                    >
-                      <div className="flex items-start gap-2.5">
-                        <input
-                          type="radio"
-                          name="vaultMode"
-                          value={option.mode}
-                          checked={active}
-                          onChange={() => setVaultMode(option.mode)}
-                          className="mt-1 accent-[var(--ring)]"
-                        />
-                        <div className="min-w-0 grow">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <strong className="text-sm">{option.title}</strong>
-                            {option.badge && (
-                              <span className="rounded bg-background border px-1.5 py-0.5 text-[11px] text-muted-foreground">
-                                {option.badge}
-                              </span>
-                            )}
-                          </div>
-                          <small className="block mt-0.5 leading-snug">{option.summary}</small>
-                        </div>
-                      </div>
-                    </label>
-                  );
-                })}
-              </div>
-
+            <div className="stack vault-setup">
+              <VaultPicker mode={vaultMode} select={setVaultMode} />
               {vaultMode === "env" && (
-                <div className="inset stack gap-2 text-xs">
+                <div className="vault-secret stack">
                   {hasEnvVaultSecret ? (
                     <span className="with-icon" style={{ color: "var(--positive)" }}>
                       <CheckCircle2 />
@@ -439,7 +350,7 @@ export function Login({ session, refresh }: { session: Session; refresh: () => P
               )}
 
               {vaultMode === "user" && (
-                <div className="inset stack gap-2 text-xs">
+                <div className="vault-secret stack">
                   <strong>Save your recovery vault key</strong>
                   <code className="block rounded bg-background border px-2.5 py-2 break-all text-foreground">
                     {generatedKey}
@@ -460,8 +371,8 @@ export function Login({ session, refresh }: { session: Session; refresh: () => P
                     </Button>
                   </div>
                   <small className="block">
-                    Store this key in 1Password, Apple Passwords, or Bitwarden. It is kept only in browser tab
-                    memory and never written to Cloudflare.
+                    Save this key in your password manager. You’ll need it again when you reload or open a new
+                    tab.
                   </small>
                   <label className="check pt-1">
                     <input
@@ -474,7 +385,7 @@ export function Login({ session, refresh }: { session: Session; refresh: () => P
                   </label>
                 </div>
               )}
-            </fieldset>
+            </div>
           )}
 
           {verifying && (
@@ -495,13 +406,8 @@ export function Login({ session, refresh }: { session: Session; refresh: () => P
           {stage !== "passkey" && (
             <>
               <ErrorNotice message={problem} />
-              <Button
-                type="submit"
-                size="lg"
-                variant={stage === "login" && supportsPasskey ? "outline" : "default"}
-                disabled={pending}
-              >
-                {pending ? (
+              <Button type="submit" size="lg" variant="default" disabled={pending}>
+                {pending && !usingPasskey ? (
                   <Busy>Checking…</Busy>
                 ) : (
                   <>
@@ -513,7 +419,7 @@ export function Login({ session, refresh }: { session: Session; refresh: () => P
                           ? setup
                             ? "Create household"
                             : "Continue"
-                          : "Sign in with email"}
+                          : "Sign in"}
                     <ArrowRight />
                   </>
                 )}
@@ -521,6 +427,27 @@ export function Login({ session, refresh }: { session: Session; refresh: () => P
             </>
           )}
 
+          {stage === "login" && supportsPasskey && (
+            <>
+              <div className="login-divider">or</div>
+              <Button
+                type="button"
+                variant="outline"
+                size="lg"
+                disabled={pending}
+                onClick={() => void handlePasskeySignIn()}
+              >
+                {usingPasskey ? (
+                  <Busy>Waiting for passkey…</Busy>
+                ) : (
+                  <>
+                    <Fingerprint />
+                    Sign in with passkey
+                  </>
+                )}
+              </Button>
+            </>
+          )}
           {stage === "code" || stage === "recover" ? (
             <Button
               variant="ghost"

@@ -1,5 +1,5 @@
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
-import { Check, RefreshCw, Wand2 } from "lucide-react";
+import { Check, FileText, Wand2 } from "lucide-react";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { decisions } from "../core/ai.ts";
@@ -21,7 +21,8 @@ import { money, shortDate } from "../core/money.ts";
 import { bankHeading } from "../core/statements.ts";
 import { AiHandoffBar, buildPromptForFlow } from "./ai-connect.tsx";
 import { api, errorText } from "./api.ts";
-import type { AiJob, AiProvider } from "./api.ts";
+import type { AiJob } from "./api.ts";
+import type { AiHandoffBarProps } from "./ai-connect.tsx";
 import { useBook } from "./book.tsx";
 import { Busy, Field, Modal, useAction } from "./ui.tsx";
 
@@ -106,11 +107,7 @@ export function buildColumnsJobPayload(
   const inferredDelimiter =
     delimiterHint ??
     primary.delimiterHint ??
-    (table.source === "pdf"
-      ? "pdf"
-      : primary.file.name.toLowerCase().endsWith(".xlsx")
-        ? "xlsx"
-        : ",");
+    (table.source === "pdf" ? "pdf" : primary.file.name.toLowerCase().endsWith(".xlsx") ? "xlsx" : ",");
   return {
     tableId: table.id,
     fileName: primary.file.name,
@@ -259,13 +256,8 @@ export function LayoutReview({
   saved,
   aiResolution,
   aiJob,
-  aiWaiting = false,
-  aiClient,
+  handoff,
   autoOpenRouter = false,
-  onAiLaunched,
-  onAiCancel,
-  onAiRetry,
-  onAiCheckNow,
   close,
   onImport,
 }: {
@@ -273,13 +265,11 @@ export function LayoutReview({
   saved?: Layout;
   aiResolution?: AiColumnResolution;
   aiJob?: AiJob | null;
-  aiWaiting?: boolean;
-  aiClient?: string;
+  handoff: Pick<
+    AiHandoffBarProps,
+    "waitingFor" | "onLaunched" | "onCancel" | "onCheck" | "onRetry" | "failed"
+  >;
   autoOpenRouter?: boolean;
-  onAiLaunched?: (provider: AiProvider | "copy") => void;
-  onAiCancel?: () => void;
-  onAiRetry?: () => void;
-  onAiCheckNow?: () => void;
   close: () => void;
   onImport: (batch: ReviewedFiles) => void;
 }) {
@@ -374,10 +364,7 @@ export function LayoutReview({
     runAutoOpenRouter();
   }, [autoOpenRouter, model, saved, aiResolution]);
 
-  const handoffPrompt = useMemo(
-    () => buildPromptForFlow("columns", { jobId: aiJob?.id }),
-    [aiJob?.id],
-  );
+  const handoffPrompt = useMemo(() => buildPromptForFlow("columns", { jobId: aiJob?.id }), [aiJob?.id]);
 
   function column(label: string, i: number, roles: readonly Role[], sample: string) {
     const assignments = roles.filter((role) => mapping[role] === i);
@@ -429,7 +416,13 @@ export function LayoutReview({
   return (
     <Modal title={step === "choose" ? "New statement layout" : "Review statement layout"} close={close} wide>
       {files.length === 1 ? (
-        <strong className="filename">{files[0].file.name}</strong>
+        <div className="layout-file">
+          <FileText aria-hidden />
+          <strong className="filename">{files[0].file.name}</strong>
+          <small>
+            {table.headers.length} columns · {table.rows.length} rows
+          </small>
+        </div>
       ) : (
         <details>
           <summary>
@@ -451,79 +444,57 @@ export function LayoutReview({
         </details>
       )}
       {receivedFromAi && (
-        <div
-          className="review-line flex items-start gap-2.5 border border-[var(--positive)]/35 bg-[var(--positive)]/10"
-          role="status"
-        >
-          <Check className="mt-0.5 size-4 shrink-0 text-[var(--positive)]" />
-          <div className="min-w-0 flex-1">
-            <strong className="text-[var(--positive)]">
-              Column mapping received from AI — ready to import
-            </strong>
-            {aiResolution?.note && <small className="mt-0.5 block">{aiResolution.note}</small>}
-          </div>
+        <div role="status">
+          <span className="ai-confirm">
+            <Check />
+            Mapping received. Check the entries before importing.
+          </span>
+          {aiResolution?.note && <small className="block">{aiResolution.note}</small>}
         </div>
       )}
-      {!saved && aiWaiting && !receivedFromAi && (
-        <div className="review-line stack" role="status">
-          <div className="split">
-            <Busy>Waiting for {aiClient || "Claude"} to send the column mapping back…</Busy>
-            <div className="flex flex-wrap items-center gap-2">
-              {onAiCheckNow && (
-                <Button variant="outline" size="sm" type="button" onClick={onAiCheckNow}>
-                  <RefreshCw /> Check now
-                </Button>
-              )}
-              {onAiRetry && (
-                <Button variant="ghost" size="sm" type="button" onClick={onAiRetry}>
-                  Retry
-                </Button>
-              )}
-              {onAiCancel && (
-                <Button variant="ghost" size="sm" type="button" onClick={onAiCancel}>
-                  Cancel
-                </Button>
-              )}
-            </div>
-          </div>
-          <small>
-            Once your AI calls <code>save_layout</code>, the columns fill in here automatically.
-          </small>
-        </div>
+      {!saved && !receivedFromAi && (
+        <section className="layout-handoff stack">
+          <p className="muted">
+            {handoff.waitingFor
+              ? "Columns will fill in when the mapping arrives."
+              : "Match the columns once. A connected client can read the headings and up to five sample rows."}
+          </p>
+          <AiHandoffBar
+            flow="columns"
+            {...handoff}
+            prompt={handoffPrompt}
+            jobId={aiJob?.id}
+            emphasis={step !== "choose" && ready ? "secondary" : "primary"}
+            hasOpenRouter={!!model}
+            onRunOpenRouter={model ? () => void action.run(suggest) : undefined}
+            openRouterLabel="Map with OpenRouter"
+            showInlineRun={step !== "choose"}
+            openRouterBusy={action.busy}
+            compact
+          />
+        </section>
       )}
       {step === "choose" && model ? (
         <>
-          <p>
-            Match the columns once for {files.length > 1 ? "these files" : "this file"}. Banker remembers the
-            layout when you import.
-          </p>
-          <section className="review-line stack">
-            <strong>Map columns with your AI subscription</strong>
-            <small>
-              Sends only headings and 5 anonymized sample rows via your connected AI — no API key needed.
-            </small>
-            <AiHandoffBar
-              flow="columns"
-              prompt={handoffPrompt}
-              jobId={aiJob?.id}
-              onLaunched={onAiLaunched}
-              compact
-            />
-          </section>
-          <section className="review-line stack">
-            <strong>Or use OpenRouter ({decisions[model].name})</strong>
-            <p>{input.headers.map((name, i) => name + " (" + input.shapes[i] + ")").join(" · ")}</p>
-            {!!input.totals.length && <p>{input.totals.join(" · ")}</p>}
-            <small>
-              Only these labels and data types go to OpenRouter. Uses credits · Zero data retention
-            </small>
-          </section>
+          <div className="stack">
+            <div>
+              <h3>OpenRouter · {decisions[model].name}</h3>
+              <p className="muted">
+                Only labels and data types are sent. Uses credits with zero data retention.
+              </p>
+            </div>
+            <details className="muted">
+              <summary>Preview shared labels</summary>
+              <p>{input.headers.map((name, i) => name + " (" + input.shapes[i] + ")").join(" · ")}</p>
+              {!!input.totals.length && <p>{input.totals.join(" · ")}</p>}
+            </details>
+          </div>
           {action.error}
           <div className="actions">
-            <Button variant="outline" disabled={action.busy} onClick={() => setStep("manual")}>
+            <Button variant="ghost" disabled={action.busy} onClick={() => setStep("manual")}>
               Match by hand
             </Button>
-            <Button disabled={action.busy || !chosen} onClick={() => action.run(suggest)}>
+            <Button variant="outline" disabled={action.busy || !chosen} onClick={() => action.run(suggest)}>
               {action.busy ? (
                 <Busy>Matching…</Busy>
               ) : (
@@ -536,25 +507,6 @@ export function LayoutReview({
         </>
       ) : (
         <>
-          {!saved && !receivedFromAi && (
-            <section className="review-line stack">
-              <div className="split">
-                <strong>New bank format — map columns with AI</strong>
-                <small>{table.headers.length} columns detected</small>
-              </div>
-              <AiHandoffBar
-                flow="columns"
-                prompt={handoffPrompt}
-                jobId={aiJob?.id}
-                onLaunched={onAiLaunched}
-                hasOpenRouter={Boolean(model)}
-                onRunOpenRouter={model ? () => void action.run(suggest) : undefined}
-                openRouterLabel={model ? "Match with AI" : undefined}
-                openRouterBusy={action.busy}
-                compact
-              />
-            </section>
-          )}
           {step === "saved" && saved && (
             <div className="split">
               <span className="muted">Saved household layout</span>
@@ -628,7 +580,7 @@ export function LayoutReview({
               ))}
             </>
           ) : (
-            <section className="review-line">
+            <section className="layout-preview">
               <strong>
                 {entryCount(items.reduce((n, s) => n + s.entries.length, 0))} read
                 {skipped > 0 && " · " + skipped + " skipped"}
@@ -647,7 +599,7 @@ export function LayoutReview({
               </small>
             </section>
           )}
-          <details open={step === "manual" || (!preview.ok && preview.edit)}>
+          <details className="layout-fields" open={step === "manual" || (!preview.ok && preview.edit)}>
             <summary>{step === "suggested" ? "Check the suggested columns" : "Column mapping"}</summary>
             {table.headers.map((h, i) =>
               column(
@@ -680,6 +632,7 @@ export function LayoutReview({
               Cancel
             </Button>
             <Button
+              variant={ready ? "default" : "outline"}
               disabled={!ready || action.busy}
               onClick={() => {
                 if (ready) onImport(preview);

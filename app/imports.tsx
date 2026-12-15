@@ -1,32 +1,33 @@
+import { parseFile } from "./read-file.ts";
 import { Mark } from "./marks.tsx";
 import { Toolbar } from "./toolbar.tsx";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CategoryReview } from "./review.tsx";
-import {
-  buildColumnsJobPayload,
-  LayoutReview,
-  parseAiColumnResult,
-} from "./layout-review.tsx";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { CategoryReview, createCategorySession } from "./review.tsx";
+import { buildColumnsJobPayload, LayoutReview, parseAiColumnResult } from "./layout-review.tsx";
 import type { AiColumnResolution, PendingFile, ReviewedFiles } from "./layout-review.tsx";
+import { createReviewStore } from "./review-state.ts";
+import { categoryGroups } from "../core/review.ts";
 import { Manual } from "./cash.tsx";
 import { Link } from "react-router";
-import { ArrowRight, Check, CloudUpload, Plus, RefreshCw, Sparkles, Trash2 } from "lucide-react";
-import { Button } from "~/components/ui/button";
+import { ArrowRight, Check, ChevronDown, CloudUpload, FileText, Plus, Trash2 } from "lucide-react";
+import { Button, buttonVariants } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { AiHandoffBar, buildPromptForFlow, providerLabel } from "./ai-connect.tsx";
+import type { HandoffProvider } from "./ai-connect.tsx";
 import { api, createAiJob, download, errorText, getAiJob } from "./api.ts";
-import type { AiJob, AiProvider } from "./api.ts";
+import type { AiJob } from "./api.ts";
 import { useBook, link, loadRates } from "./book.tsx";
 import { Modal, Busy, useAction } from "./ui.tsx";
 import type { BankTable } from "../core/layout.ts";
 import { accountName } from "../core/model.ts";
 import type { Document, Statement } from "../core/model.ts";
 import { shortDate, money, periodName } from "../core/money.ts";
-import { parseFile } from "./read-file.ts";
 
 type Result = {
   pending?: PendingFile;
   name: string;
+  size: number;
+  reading?: boolean;
   issue?: string;
   entries?: number;
   id?: string;
@@ -36,7 +37,7 @@ type Result = {
 
 type ColumnsJobState = {
   job: AiJob | null;
-  creating: boolean;
+  polling?: boolean;
   waiting: boolean;
   client: string;
   resolution?: AiColumnResolution;
@@ -47,6 +48,90 @@ type ReviewModalState = {
   files: PendingFile[];
   autoOpenRouter?: boolean;
 };
+
+type ImportState = {
+  results: Result[];
+  columnJobs: Record<string, ColumnsJobState>;
+  categories: ReturnType<typeof createCategorySession>;
+  holder?: string;
+  progress: string;
+  warning: string;
+  current: number;
+  total: number;
+  autoReview?: string;
+};
+
+function newSession() {
+  return createReviewStore<ImportState>({
+    results: [],
+    columnJobs: {},
+    categories: createCategorySession(),
+    progress: "",
+    warning: "",
+    current: 0,
+    total: 0,
+  });
+}
+
+// Files and job ids stay in this tab for the lifetime of the signed-in household.
+type ImportSession = ReturnType<typeof newSession>;
+const sessions = new WeakMap<AbortSignal, ImportSession>();
+function sessionFor(scope: AbortSignal) {
+  const existing = sessions.get(scope);
+  if (existing) return existing;
+  const session = newSession();
+  sessions.set(scope, session);
+  scope.addEventListener("abort", () => sessions.delete(scope), { once: true });
+  return session;
+}
+
+function prepareColumns(session: ImportSession, files: PendingFile[]) {
+  const id = files[0].table.id;
+  const preparing = { job: null, waiting: false, client: "" };
+  session.update({ columnJobs: { ...session.read().columnJobs, [id]: preparing } });
+  function finish(job: AiJob | null, error?: string) {
+    const { columnJobs } = session.read();
+    if (columnJobs[id] !== preparing) return;
+    session.update({ columnJobs: { ...columnJobs, [id]: { ...preparing, job, error } } });
+  }
+  void createAiJob({
+    kind: "columns",
+    payload: buildColumnsJobPayload(files, files[0].delimiterHint),
+    returnPath: "/#/files",
+  }).then(
+    (job) => finish(job),
+    (error) => finish(null, errorText(error)),
+  );
+}
+
+async function pollColumns(session: ImportSession, id: string, file: PendingFile) {
+  const initial = session.read().columnJobs[id];
+  if (!initial?.job || initial.resolution || initial.polling) return;
+  const jobId = initial.job.id;
+  const current = () => session.read().columnJobs[id];
+  function update(patch: Partial<ColumnsJobState>) {
+    const { columnJobs } = session.read();
+    if (columnJobs[id]?.job?.id !== jobId) return;
+    session.update({ columnJobs: { ...columnJobs, [id]: { ...columnJobs[id], ...patch } } });
+  }
+  update({ polling: true });
+  try {
+    const job = await getAiJob(jobId);
+    if (current()?.job?.id !== jobId) return;
+    if (job.status !== "completed") return;
+    const resolution = parseAiColumnResult(file.table, job.result, jobId);
+    if (!resolution) {
+      update({ job: null, waiting: false, error: "Check the mapping manually or retry." });
+      return;
+    }
+    if (current().waiting) session.update({ autoReview: id });
+    update({ job, resolution, waiting: false });
+  } catch {
+    // Retry transient failures on the next tick or focus.
+  } finally {
+    update({ polling: false });
+  }
+}
 
 async function detectDelimiterHint(file: File, table: BankTable): Promise<string> {
   if (table.source === "pdf") return "pdf";
@@ -156,46 +241,54 @@ function Sources() {
   );
 }
 
-export default function Imports() {
+export default function Imports({ scope }: { scope: AbortSignal }) {
   const { book, ledger, refresh, user, ai } = useBook();
   const input = useRef<HTMLInputElement>(null);
   const [drag, setDrag] = useState(false);
   const [manual, setManual] = useState(false);
-  const [holder, setHolder] = useState(user.role === "member" ? user.name : "");
-  const [progress, setProgress] = useState("");
-  const [results, setResults] = useState<Result[]>([]);
+  const [session] = useState(() => sessionFor(scope));
+  const {
+    results,
+    columnJobs,
+    categories,
+    warning,
+    progress,
+    current,
+    total,
+    holder: selectedHolder,
+    autoReview,
+  } = useSyncExternalStore(session.subscribe, session.read);
+  const holder = selectedHolder ?? (user.role === "member" ? user.name : "");
   const [review, setReview] = useState<ReviewModalState>();
-  const [columnJobs, setColumnJobs] = useState<Record<string, ColumnsJobState>>({});
-  const [warning, setWarning] = useState("");
-  const [current, setCurrent] = useState(0);
-  const [total, setTotal] = useState(0);
-  const active = useRef(false);
-  const startedJobIds = useRef(new Set<string>());
-  const pollingInFlight = useRef(new Set<string>());
-  const columnJobsRef = useRef(columnJobs);
-  const reviewRef = useRef(review);
-  useEffect(() => {
-    columnJobsRef.current = columnJobs;
-  }, [columnJobs]);
-  useEffect(() => {
-    reviewRef.current = review;
-  }, [review]);
+  const [clearing, setClearing] = useState(false);
 
   async function importFiles(files: File[], prepared?: ReviewedFiles) {
-    if (active.current || !files.length) return;
-    active.current = true;
-    if (!prepared) setResults([]);
-    setTotal(files.length);
-    setCurrent(0);
-    setWarning("");
+    if (session.read().progress || !files.length) return;
+    const previous = session.read();
+    const queued = files.map((file) => ({ name: file.name, size: file.size, reading: true }));
+    // Keep pending layouts when another batch is dropped. Replace rows in place on save,
+    // including files with identical names and partially selected groups.
+    const retained = prepared ? previous.results : previous.results.filter((r) => r.pending);
+    const batch = prepared ? retained : [...retained, ...queued];
+    session.update({
+      results: batch,
+      current: 0,
+      total: files.length,
+      warning: "",
+      progress: "Reading statements…",
+      categories: prepared ? previous.categories : createCategorySession(),
+    });
+    const setProgress = (progress: string) => session.update({ progress });
     const parsed: Statement[] = [];
     try {
       for (const [i, file] of files.entries()) {
+        if (scope.aborted) return;
         const step = (s: string) => setProgress(`${i + 1} of ${files.length} · ${s}`);
         step("Reading " + file.name);
-        const result: Result = { name: file.name };
+        const result: Result = { name: file.name, size: file.size };
         try {
           const item = prepared?.statements.get(file) ?? (await parseFile(file, step));
+          if (scope.aborted) return;
           if ("source" in item) {
             const delimiterHint = await detectDelimiterHint(file, item);
             result.pending = { file, table: item, delimiterHint };
@@ -214,10 +307,14 @@ export default function Imports() {
         } catch (error) {
           result.issue = errorText(error);
         }
-        setCurrent(i + 1);
-        setResults((prev) => [...prev.filter((r) => r.pending?.file !== file), result]);
+        session.update({
+          current: i + 1,
+          results: session
+            .read()
+            .results.map((r) => ((prepared ? r.pending?.file === file : r === queued[i]) ? result : r)),
+        });
       }
-      if (parsed.length) {
+      if (parsed.length && !scope.aborted) {
         if (
           prepared &&
           !book.changes.some(
@@ -227,23 +324,26 @@ export default function Imports() {
           try {
             await api("change", prepared.layout);
           } catch (error) {
-            setWarning("Statements imported. Could not save this layout. " + errorText(error));
+            session.update({
+              warning: "Statements imported. Could not save this layout. " + errorText(error),
+            });
           }
         }
         const failed = await loadRates(parsed, book.rates, setProgress);
-        if (failed.length)
-          setWarning(
-            (message) =>
-              (message && message + " ") + "Missing rates for " + failed.join(", ") + ". Retry in Settings.",
-          );
+        if (failed.length) {
+          const { warning } = session.read();
+          session.update({
+            warning:
+              (warning && warning + " ") + "Missing rates for " + failed.join(", ") + ". Retry in Settings.",
+          });
+        }
         setProgress("Checking overlaps and transfers…");
         await refresh();
       }
     } catch (error) {
-      setWarning(errorText(error));
+      session.update({ warning: errorText(error) });
     } finally {
-      active.current = false;
-      setProgress("");
+      session.update({ progress: "" });
     }
   }
   const busy = !!progress;
@@ -261,187 +361,81 @@ export default function Imports() {
     () => new Map(book.changes.filter((c) => c.type === "layout").map((c) => [c.id, c])),
     [book.changes],
   );
-  const unknownGroupEntries = useMemo(
-    () => [...groups.entries()].filter(([id]) => !layouts.has(id)),
-    [groups, layouts],
-  );
-  const groupsRef = useRef(groups);
   useEffect(() => {
-    groupsRef.current = groups;
-  }, [groups]);
-
-  const createColumnsJob = useCallback((tableId: string, files: PendingFile[]) => {
-    startedJobIds.current.add(tableId);
-    setColumnJobs((prev) => ({
-      ...prev,
-      [tableId]: {
-        job: prev[tableId]?.job ?? null,
-        creating: true,
-        waiting: false,
-        client: prev[tableId]?.client ?? "Claude",
-        error: undefined,
-      },
-    }));
-    void createAiJob({
-      kind: "columns",
-      payload: buildColumnsJobPayload(files, files[0].delimiterHint),
-      returnPath: "/#/files",
-    })
-      .then((job) => {
-        setColumnJobs((prev) => ({
-          ...prev,
-          [tableId]: {
-            job,
-            creating: false,
-            waiting: false,
-            client: prev[tableId]?.client ?? "Claude",
-            resolution: prev[tableId]?.resolution,
-            error: undefined,
-          },
-        }));
-      })
-      .catch((err) => {
-        setColumnJobs((prev) => ({
-          ...prev,
-          [tableId]: {
-            job: prev[tableId]?.job ?? null,
-            creating: false,
-            waiting: false,
-            client: prev[tableId]?.client ?? "Claude",
-            error: errorText(err),
-          },
-        }));
+    // Group the complete batch before preparing each prompt, including same-layout files.
+    if (busy) return;
+    const jobs = session.read().columnJobs;
+    if (Object.keys(jobs).some((id) => !groups.has(id))) {
+      session.update({
+        columnJobs: Object.fromEntries(Object.entries(jobs).filter(([id]) => groups.has(id))),
       });
-  }, []);
+    }
+    for (const [id, files] of groups) {
+      if (!layouts.has(id) && !session.read().columnJobs[id]) prepareColumns(session, files);
+    }
+  }, [busy, groups, layouts, session]);
 
-  // Eagerly create a pending columns job as soon as an unknown file group is parsed so
-  // clicking "Open in Claude" is a synchronous <a target="_blank"> click (popup-blocker safe).
+  const active = Object.values(columnJobs).some((state) => state.job && !state.resolution);
+  const waiting = Object.values(columnJobs).some((state) => state.waiting);
   useEffect(() => {
-    for (const [id, files] of unknownGroupEntries) {
-      if (!startedJobIds.current.has(id)) {
-        createColumnsJob(id, files);
-      }
-    }
-    // Clean up only once the pending file group has been imported/cleared from groups
-    // (not when save_layout saves a layout decision to D1 while we're awaiting the job result).
-    for (const id of [...startedJobIds.current]) {
-      if (!groups.has(id)) {
-        startedJobIds.current.delete(id);
-        setColumnJobs((prev) => {
-          if (!(id in prev)) return prev;
-          const next = { ...prev };
-          delete next[id];
-          return next;
-        });
-      }
-    }
-  }, [unknownGroupEntries, groups, createColumnsJob]);
-
-  const pollColumnsJob = useCallback(async (tableId: string) => {
-    const currentState = columnJobsRef.current[tableId];
-    const jobId = currentState?.job?.id;
-    if (!jobId || currentState.resolution || pollingInFlight.current.has(tableId)) return;
-    const files = groupsRef.current.get(tableId);
-    if (!files?.length) return;
-    pollingInFlight.current.add(tableId);
-    try {
-      const updated = await getAiJob(jobId);
-      const resolution =
-        updated.status === "completed"
-          ? parseAiColumnResult(files[0].table, updated.result, updated.id)
-          : null;
-      if (resolution) {
-        const wasWaiting = Boolean(columnJobsRef.current[tableId]?.waiting);
-        setColumnJobs((prev) => {
-          const existing = prev[tableId];
-          if (!existing || existing.job?.id !== jobId) return prev;
-          return {
-            ...prev,
-            [tableId]: { ...existing, job: updated, waiting: false, resolution, error: undefined },
-          };
-        });
-        if (!reviewRef.current && wasWaiting) {
-          setReview({ files });
-        }
-      } else {
-        setColumnJobs((prev) => {
-          const existing = prev[tableId];
-          if (!existing || existing.job?.id !== jobId) return prev;
-          return { ...prev, [tableId]: { ...existing, job: updated } };
-        });
-      }
-    } catch {
-      // Keep polling silently on transient network hiccups.
-    } finally {
-      pollingInFlight.current.delete(tableId);
-    }
-  }, []);
-
-  const hasActiveColumnsJobs = Object.values(columnJobs).some(
-    (s) => Boolean(s.job) && !s.resolution && s.job?.status !== "completed",
-  );
-  const hasWaitingColumnsJobs = Object.values(columnJobs).some(
-    (s) => s.waiting && Boolean(s.job) && !s.resolution,
-  );
-
-  useEffect(() => {
-    if (!hasActiveColumnsJobs) return;
-    function pollAll() {
+    if (!active) return;
+    function poll(waitingOnly = false) {
       if (document.hidden) return;
-      for (const [id, state] of Object.entries(columnJobsRef.current)) {
-        if (state.job && !state.resolution && state.job.status !== "completed") {
-          void pollColumnsJob(id);
-        }
+      for (const [id, files] of groups) {
+        if (!waitingOnly || session.read().columnJobs[id]?.waiting) void pollColumns(session, id, files[0]);
       }
     }
-    window.addEventListener("focus", pollAll);
-    document.addEventListener("visibilitychange", pollAll);
-    const timer = hasWaitingColumnsJobs
-      ? window.setInterval(() => {
-          if (document.hidden) return;
-          for (const [id, state] of Object.entries(columnJobsRef.current)) {
-            if (state.waiting && state.job && !state.resolution) {
-              void pollColumnsJob(id);
-            }
-          }
-        }, 2000)
-      : undefined;
+    const resume = () => poll();
+    resume();
+    window.addEventListener("focus", resume);
+    document.addEventListener("visibilitychange", resume);
+    const timer = waiting ? window.setInterval(() => poll(true), 2000) : undefined;
     return () => {
-      window.removeEventListener("focus", pollAll);
-      document.removeEventListener("visibilitychange", pollAll);
-      if (timer !== undefined) window.clearInterval(timer);
+      window.removeEventListener("focus", resume);
+      document.removeEventListener("visibilitychange", resume);
+      window.clearInterval(timer);
     };
-  }, [hasActiveColumnsJobs, hasWaitingColumnsJobs, pollColumnsJob]);
+  }, [session, groups, active, waiting]);
 
-  function markColumnsLaunched(tableId: string, provider: AiProvider | "copy") {
-    const client = provider === "copy" ? "your AI" : providerLabel(provider);
-    setColumnJobs((prev) => {
-      const existing = prev[tableId];
-      return {
-        ...prev,
-        [tableId]: {
-          job: existing?.job ?? null,
-          creating: existing?.creating ?? false,
-          waiting: true,
-          client,
-          resolution: existing?.resolution,
-          error: existing?.error,
-        },
-      };
-    });
-  }
+  useEffect(() => {
+    if (!autoReview || busy) return;
+    const files = groups.get(autoReview);
+    if (review && review.files[0].table.id !== autoReview) return;
+    if (files && !review) setReview({ files });
+    session.update({ autoReview: undefined });
+  }, [autoReview, busy, groups, review, session]);
 
-  function cancelColumnsWaiting(tableId: string) {
-    setColumnJobs((prev) => {
-      const existing = prev[tableId];
-      if (!existing) return prev;
-      return { ...prev, [tableId]: { ...existing, waiting: false } };
-    });
+  function jobActions(files: PendingFile[]) {
+    const id = files[0].table.id;
+    const state = columnJobs[id];
+    function setWaiting(client: string) {
+      const jobs = session.read().columnJobs;
+      if (!jobs[id]?.job) return;
+      session.update({ columnJobs: { ...jobs, [id]: { ...jobs[id], waiting: !!client, client } } });
+    }
+    return {
+      jobId: state?.job?.id,
+      waitingFor: state?.waiting ? state.client : undefined,
+      failed: !!state?.error,
+      onLaunched: (provider: HandoffProvider) => setWaiting(providerLabel(provider)),
+      onCheck: () => void pollColumns(session, id, files[0]),
+      onCancel: () => setWaiting(""),
+      onRetry: () => prepareColumns(session, files),
+    };
   }
 
   const rejected = results.filter((r) => r.issue).length;
   const added = results.filter((r) => r.added).length;
-  const imported = new Set(results.map((r) => r.id));
+  const payees = useMemo(() => {
+    const imported = new Set(results.map((r) => r.id));
+    return categoryGroups(
+      ledger,
+      ledger.rows.filter((row) => row.sources.some((id) => imported.has(id))),
+    );
+  }, [ledger, results]);
+  const steps = [...groups.keys()];
+  const needsReview = busy || steps.length > 0 || payees.length > 0;
+  const reading = results.filter((r) => r.reading).length;
   const overlaps = ledger.allRows.reduce((n, r) => n + r.sources.length - 1, 0);
   const names = book.documents.flatMap((d) => (d.statement.holder ? [d.statement.holder] : []));
   const activeReviewId = review?.files[0]?.table.id;
@@ -467,7 +461,7 @@ export default function Imports() {
               maxLength={60}
               list="holders"
               value={holder}
-              onChange={(e) => setHolder(e.target.value)}
+              onChange={(e) => session.update({ holder: e.target.value })}
             />
             <datalist id="holders">
               {[...new Set(["Shared", user.name, ...names])].map((n) => (
@@ -521,8 +515,10 @@ export default function Imports() {
             </>
           )}
         </button>
-        <details>
-          <summary>Supported statements</summary>
+        <details className="statement-help">
+          <summary>
+            <ChevronDown /> Supported statements
+          </summary>
           <div className="muted stack">
             <p>
               Use a Swisscard PDF, XLSX or CSV, a Revolut PDF or CSV per currency (keep the times and balances
@@ -560,172 +556,148 @@ export default function Imports() {
             {warning}
           </p>
         )}
-        {results.length > 0 && !busy && (
-          <div aria-live="polite">
-            {pending.length > 0 && (
-              <p className="stat">
-                {pending.length === 1 ? "1 file needs review" : pending.length + " files need review"}
-              </p>
-            )}
-            {results.length !== pending.length && (
-              <p className="stat">
-                {added} added · {results.length - pending.length - rejected - added} already saved ·{" "}
-                {rejected} rejected
-              </p>
-            )}
-            {[...groups].map(([id, files]) => {
-              const state = columnJobs[id];
-              if (layouts.has(id) && !state) {
+        {results.length > 0 && (
+          <div className="import-batch">
+            <div className="split">
+              <h2>
+                {results.length} {results.length === 1 ? "file" : "files"}
+                {pending.length ? ` · ${pending.length} to review` : ""}
+              </h2>
+              <small>
+                {reading
+                  ? `${reading} to process`
+                  : `${added} added · ${results.length - pending.length - rejected - added} already saved · ${rejected} rejected`}
+              </small>
+              <button
+                type="button"
+                className="ai-alternate"
+                disabled={busy}
+                onClick={() => setClearing(true)}
+              >
+                Clear list
+              </button>
+            </div>
+            <ul aria-label="Import status" aria-live="polite">
+              {results.map((result, i) => {
+                const table = result.pending?.table;
+                const step = table ? steps.indexOf(table.id) + 1 : 0;
+                const mapped = table && (columnJobs[table.id]?.resolution || layouts.has(table.id));
+                const status = result.reading
+                  ? "Queued"
+                  : result.issue
+                    ? "Rejected"
+                    : table
+                      ? "review"
+                      : result.added
+                        ? "Imported"
+                        : "Already saved";
                 return (
-                  <div className="line" key={id}>
-                    <span className="min-w-0 flex-1">
-                      <strong>Saved layout</strong>
-                      <small className="block truncate">
-                        {files.length === 1
-                          ? files[0].file.name
-                          : files.length + " statements · " + files[0].file.name}
-                      </small>
-                    </span>
-                    <Button variant="outline" size="sm" onClick={() => setReview({ files })}>
-                      Review layout
-                    </Button>
-                  </div>
-                );
-              }
-              const table = files[0].table;
-              const prompt = buildPromptForFlow("columns", { jobId: state?.job?.id });
-              return (
-                <div className="review-line stack my-3" key={id}>
-                  <div className="split">
-                    <div className="min-w-0 flex-1">
-                      <strong className="with-icon">
-                        <Sparkles className="size-4 text-[var(--link)]" />
-                        New bank format detected — map columns with AI
-                      </strong>
-                      <small className="mt-0.5 block truncate">
-                        {files.length === 1
-                          ? files[0].file.name
-                          : files.length + " statements · " + files[0].file.name}{" "}
-                        · {table.headers.length} columns · {table.rows.length.toLocaleString("en")} rows ·
-                        remembered once saved
-                      </small>
-                    </div>
-                    <Button variant="outline" size="sm" onClick={() => setReview({ files })}>
-                      Review layout
-                    </Button>
-                  </div>
-                  {state?.resolution ? (
-                    <div
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--positive)]/35 bg-[var(--positive)]/10 px-3 py-2 text-sm"
-                      role="status"
-                    >
-                      <span className="with-icon text-[var(--positive)]">
-                        <Check className="size-4" />
-                        <strong>Column mapping received from AI — ready to import</strong>
-                      </span>
-                      <Button size="sm" onClick={() => setReview({ files })}>
-                        Review &amp; import
-                      </Button>
-                    </div>
-                  ) : (
-                    <>
-                      {state?.waiting && (
-                        <div className="split rounded-lg border bg-background px-3 py-2" role="status">
-                          <Busy>
-                            Waiting for {state.client || "Claude"} to send the column mapping back…
-                          </Busy>
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              type="button"
-                              onClick={() => void pollColumnsJob(id)}
-                            >
-                              <RefreshCw /> Check now
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              type="button"
-                              onClick={() => createColumnsJob(id, files)}
-                            >
-                              Retry
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              type="button"
-                              onClick={() => cancelColumnsWaiting(id)}
-                            >
-                              Cancel
-                            </Button>
-                          </div>
-                        </div>
-                      )}
-                      <AiHandoffBar
-                        flow="columns"
-                        prompt={prompt}
-                        jobId={state?.job?.id}
-                        onLaunched={(provider) => markColumnsLaunched(id, provider)}
-                        hasOpenRouter={Boolean(ai?.columns)}
-                        onRunOpenRouter={
-                          ai?.columns ? () => setReview({ files, autoOpenRouter: true }) : undefined
-                        }
-                        openRouterLabel="Use OpenRouter API key"
-                      />
-                      {state?.error && (
-                        <small className="block">
-                          Could not prepare AI handoff ({state.error}). You can still use{" "}
-                          <button
-                            type="button"
-                            className="text-link"
-                            onClick={() => createColumnsJob(id, files)}
-                          >
-                            retry
-                          </button>{" "}
-                          or map columns manually.
-                        </small>
-                      )}
-                    </>
-                  )}
-                </div>
-              );
-            })}
-            {results
-              .filter((r) => r.issue)
-              .map((r, i) => (
-                <div className="error my-2" key={i}>
-                  <strong>{r.name}</strong>
-                  <p>{r.issue}</p>
-                </div>
-              ))}
-            {results.length > rejected + pending.length && (
-              <CategoryReview
-                rows={ledger.rows.filter((row) => row.sources.some((id) => imported.has(id)))}
-              />
-            )}
-            {results.length > rejected + pending.length && (
-              <details>
-                <summary>Import details</summary>
-                {results
-                  .filter((r) => r.id)
-                  .map((r, i) => (
-                    <div className="line" key={i}>
-                      <Check className="subicon" />
-                      <span className="filename grow">{r.name}</span>
+                  <li key={i}>
+                    <FileText aria-hidden />
+                    <div>
+                      <strong className="filename">{result.name}</strong>
                       <small>
-                        {r.added
-                          ? (r.entries ?? 0) > 0
-                            ? r.entries + " entries"
-                            : "Balance"
-                          : "Already saved"}
-                        {r.skipped ? " · " + r.skipped + " skipped" : ""}
+                        {table
+                          ? `${table.headers.length} columns · ${table.rows.length.toLocaleString("en")} rows`
+                          : result.size < 1024
+                            ? result.size + " B"
+                            : (result.size / 1024).toLocaleString("en", { maximumFractionDigits: 1 }) + " KB"}
+                        {result.skipped ? " · " + result.skipped + " skipped" : ""}
                       </small>
+                      {result.issue && <small className="block text-destructive">{result.issue}</small>}
                     </div>
-                  ))}
-              </details>
-            )}
+                    <span className="file-status" data-state={status}>
+                      {table
+                        ? (mapped ? "Review layout" : "Needs column mapping") + " · Step " + step
+                        : status}
+                      {result.added &&
+                        (result.entries
+                          ? result.entries === 1
+                            ? " · 1 entry"
+                            : ` · ${result.entries.toLocaleString("en")} entries`
+                          : " · Balance")}
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
           </div>
+        )}
+        {!busy &&
+          [...groups].map(([id, files], index) => {
+            const state = columnJobs[id];
+            const mapped = state?.resolution || layouts.has(id);
+            return (
+              <section className="review-step" key={id} data-queued={index > 0}>
+                <span className="step-label">Step {index + 1}</span>
+                <div className="stack">
+                  <div>
+                    <h2>{mapped ? "Review the column mapping" : "Map statement columns"}</h2>
+                    <p>
+                      {files[0].file.name}
+                      {files.length > 1 && ` and ${files.length - 1} more`} ·{" "}
+                      {mapped ? "Check the entries before importing." : "Banker will remember this layout."}
+                    </p>
+                  </div>
+                  <div className="review-actions">
+                    {mapped ? (
+                      <>
+                        {state?.resolution && (
+                          <span className="ai-confirm" role="status">
+                            <Check /> Mapping received
+                          </span>
+                        )}
+                        <Button
+                          variant={index === 0 ? "default" : "outline"}
+                          onClick={() => setReview({ files })}
+                        >
+                          {state?.resolution ? "Review & import" : "Review layout"}
+                        </Button>
+                      </>
+                    ) : (
+                      <>
+                        <AiHandoffBar
+                          flow="columns"
+                          {...jobActions(files)}
+                          emphasis={index === 0 ? "primary" : "secondary"}
+                          prompt={buildPromptForFlow("columns", { jobId: state?.job?.id })}
+                          hasOpenRouter={!!ai?.columns}
+                          openRouterLabel="Map with OpenRouter"
+                          onRunOpenRouter={
+                            ai?.columns ? () => setReview({ files, autoOpenRouter: true }) : undefined
+                          }
+                        />
+                        <Button variant="ghost" size="sm" onClick={() => setReview({ files })}>
+                          Review layout
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                  {state?.error && <small role="alert">Couldn’t prepare the mapping. {state.error}</small>}
+                </div>
+              </section>
+            );
+          })}
+        {!busy && results.some((r) => r.id) && (
+          <CategoryReview groups={payees} step={steps.length + 1} session={categories} />
+        )}
+        {clearing && (
+          <Modal title="Clear this import list?" close={() => setClearing(false)}>
+            <p>Saved statements stay in the household. You’ll need to drop any unfinished files again.</p>
+            <div className="actions">
+              <Button variant="outline" onClick={() => setClearing(false)}>
+                Cancel
+              </Button>
+              <Button
+                onClick={() => {
+                  session.update({ ...newSession().read(), autoReview: undefined });
+                  setClearing(false);
+                }}
+              >
+                Clear list
+              </Button>
+            </div>
+          </Modal>
         )}
       </section>
       {book.documents.length > 0 && (
@@ -742,7 +714,11 @@ export default function Imports() {
             )}
             <p className="muted">{overlaps.toLocaleString("en")} overlapping copies counted once</p>
           </div>
-          <Link to="/" className="action primary">
+          <Link
+            to="/"
+            data-slot="button"
+            className={buttonVariants({ variant: needsReview ? "outline" : "default" })}
+          >
             Overview <ArrowRight />
           </Link>
         </div>
@@ -754,15 +730,8 @@ export default function Imports() {
           saved={layouts.get(review.files[0].table.id)}
           aiResolution={activeReviewJob?.resolution}
           aiJob={activeReviewJob?.job ?? null}
-          aiWaiting={activeReviewJob?.waiting ?? false}
-          aiClient={activeReviewJob?.client}
+          handoff={jobActions(review.files)}
           autoOpenRouter={review.autoOpenRouter}
-          onAiLaunched={
-            activeReviewId ? (provider) => markColumnsLaunched(activeReviewId, provider) : undefined
-          }
-          onAiCancel={activeReviewId ? () => cancelColumnsWaiting(activeReviewId) : undefined}
-          onAiRetry={activeReviewId ? () => createColumnsJob(activeReviewId, review.files) : undefined}
-          onAiCheckNow={activeReviewId ? () => void pollColumnsJob(activeReviewId) : undefined}
           close={() => setReview(undefined)}
           onImport={(batch) => {
             setReview(undefined);

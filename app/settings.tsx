@@ -16,7 +16,7 @@ import {
   LogOut,
   Plus,
   RefreshCw,
-  Shield,
+  Smartphone,
   ShieldCheck,
   Tags,
   Trash2,
@@ -47,24 +47,13 @@ import { useBook } from "./book.tsx";
 import { Busy, CopyText, ErrorNotice, Field, Modal, useAction, formValue } from "./ui.tsx";
 import { AiSettings, FirecrawlSettings } from "./ai.tsx";
 import { Ibkr } from "./ibkr.tsx";
+import { VaultPicker, vaultLabels, vaultDescriptions } from "./vault-picker.tsx";
 import { Install } from "./install.tsx";
 
 type Roster = { members: Member[]; pending: { email: string; expires: number }[] };
 type TotpEnrollment = { totpURI: string; backupCodes: string[] };
 
 const shortDate = new Intl.DateTimeFormat("en-GB", { dateStyle: "medium" });
-
-const VAULT_LABELS: Record<VaultMode, string> = {
-  kv: "Cloudflare KV",
-  env: "Worker Secret",
-  user: "User-Held Key",
-};
-
-const VAULT_DESCRIPTIONS: Record<VaultMode, string> = {
-  kv: "Auto-managed encryption key stored in Cloudflare KV (separate from D1). Supports daily automated IBKR sync.",
-  env: "Uses your VAULT_SECRET (or BETTER_AUTH_SECRET) Cloudflare Worker secret. Supports daily automated IBKR sync.",
-  user: "Encryption key never leaves your password manager and browser tab memory. MCP tools and manual IBKR refreshes work; unattended daily IBKR cron is paused.",
-};
 
 function Members() {
   const [roster, setRoster] = useState<Roster>();
@@ -105,7 +94,7 @@ function Members() {
         <Field label="Invite by email">
           <Input name="email" required autoComplete="off" type="email" placeholder="Email address" />
         </Field>
-        <Button type="submit" disabled={action.busy}>
+        <Button type="submit" variant="outline" className="justify-self-start" disabled={action.busy}>
           <UserPlus />
           Create invitation link
         </Button>
@@ -240,12 +229,13 @@ function SecuritySettings({
 
       {/* Passkeys */}
       <div className="stack gap-2">
-        <div className="split">
+        <div className="security-row">
+          <span className="icon-well">
+            <Fingerprint />
+          </span>
           <div>
             <h3>Passkeys</h3>
-            <small className="block">
-              Sign in with Touch ID, Face ID, or a password manager — satisfies MFA automatically.
-            </small>
+            <small className="block">Sign in with Touch ID, Face ID or a password manager.</small>
           </div>
           {supportsPasskey && (
             <Button type="button" variant="outline" size="sm" onClick={() => setModal("add-passkey")}>
@@ -257,9 +247,6 @@ function SecuritySettings({
         {!supportsPasskey && <small>This browser does not support WebAuthn passkeys.</small>}
         <ErrorNotice message={loadError} />
         {!passkeys && !loadError && <Busy>Loading passkeys…</Busy>}
-        {passkeys && passkeys.length === 0 && (
-          <small>No passkeys registered yet. Add one for faster passwordless sign-in.</small>
-        )}
         {passkeys && passkeys.length > 0 && (
           <div>
             {passkeys.map((item) => (
@@ -272,7 +259,8 @@ function SecuritySettings({
                 <Button
                   type="button"
                   size="sm"
-                  variant="outline"
+                  variant="ghost"
+                  className="quiet-remove"
                   disabled={action.busy}
                   onClick={() => setRemoveTarget(item)}
                 >
@@ -287,31 +275,26 @@ function SecuritySettings({
 
       {/* Optional TOTP 2FA */}
       <div className="border-t pt-4 stack gap-2">
-        <div className="split">
+        <div className="security-row">
+          <span className="icon-well">
+            <Smartphone />
+          </span>
           <div>
-            <h3>Authenticator app (optional 2FA)</h3>
+            <h3>
+              Authenticator app <small>{totpEnabled ? "2FA enabled" : "Optional"}</small>
+            </h3>
             <small className="block">
               {totpEnabled
-                ? "A 6-digit TOTP code is required when signing in with email and password."
-                : "Optional extra verification for password sign-ins. Passkey logins bypass TOTP automatically."}
+                ? "Password sign-ins require a six-digit code."
+                : "Require a six-digit code when signing in with a password."}
             </small>
           </div>
           {totpEnabled ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => setModal("disable-totp")}
-            >
+            <Button type="button" variant="outline" size="sm" onClick={() => setModal("disable-totp")}>
               Turn off 2FA
             </Button>
           ) : (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => setModal("enable-totp")}
-            >
+            <Button type="button" variant="outline" size="sm" onClick={() => setModal("enable-totp")}>
               <KeyRound />
               Enable 2FA
             </Button>
@@ -377,8 +360,8 @@ function SecuritySettings({
       {removeTarget && (
         <Modal title="Remove passkey?" close={() => !action.busy && setRemoveTarget(undefined)}>
           <p>
-            Remove <strong>{removeTarget.name || "Passkey"}</strong>? You can still sign in with your email and
-            password or any other passkey.
+            Remove <strong>{removeTarget.name || "Passkey"}</strong>? You can still sign in with your email
+            and password or any other passkey.
           </p>
           {action.error}
           <div className="actions">
@@ -589,13 +572,12 @@ function VaultSettings() {
         <h2>Vault encryption</h2>
         {status && (
           <span className="status-badge" data-active={!status.locked}>
-            {VAULT_LABELS[status.mode]} · {status.locked ? "Locked" : "Active"}
+            {vaultLabels[status.mode]} · {status.locked ? "Locked" : "Active"}
           </span>
         )}
       </div>
       <p className="muted">
-        Protects saved credentials (IBKR Flex token, optional OpenRouter &amp; Firecrawl keys, and encrypted
-        chat history) separately from household ledger rows.
+        The vault protects your chat history, IBKR token and API keys separately from your household ledger.
       </p>
 
       <ErrorNotice message={loadError} />
@@ -603,19 +585,9 @@ function VaultSettings() {
 
       {status && (
         <>
-          <div className="inset stack gap-1.5 text-sm">
-            <div className="split">
-              <span className="with-icon">
-                <Shield />
-                <strong>{VAULT_LABELS[status.mode]}</strong>
-              </span>
-              <small>{status.supportsCron ? "Daily IBKR cron supported" : "Manual IBKR refresh only"}</small>
-            </div>
-            <small className="block">{VAULT_DESCRIPTIONS[status.mode]}</small>
-          </div>
-
+          {!isOwner && <small>{vaultDescriptions[status.mode]}</small>}
           {status.mode === "user" && (
-            <div className="rounded-lg border p-3.5 stack gap-3">
+            <div className="vault-lock stack">
               <div className="split">
                 <span className="with-icon text-sm">
                   {hasMemoryKey && !status.locked ? (
@@ -626,7 +598,7 @@ function VaultSettings() {
                   ) : (
                     <>
                       <Lock style={{ color: "var(--warning)" }} />
-                      Vault locked — enter your key to access saved credentials
+                      Enter your key to unlock saved credentials.
                     </>
                   )}
                 </span>
@@ -672,7 +644,11 @@ function VaultSettings() {
                     />
                   </Field>
                   <div className="actions">
-                    <Button type="submit" size="sm">
+                    <Button
+                      type="submit"
+                      size="sm"
+                      variant={selectedMode === status.mode ? "default" : "outline"}
+                    >
                       <LockOpen />
                       Unlock for this tab
                     </Button>
@@ -684,7 +660,7 @@ function VaultSettings() {
 
           {isOwner && (
             <form
-              className="stack gap-3 border-t pt-4"
+              className="stack vault-setup"
               onSubmit={(e) => {
                 e.preventDefault();
                 setNotice("");
@@ -693,57 +669,19 @@ function VaultSettings() {
                   setStatus(updated);
                   if (selectedMode === "user" && !getSessionVaultKey()) {
                     setSessionVaultKey(generatedKey);
-                    setNotice("Switched to User-Held Vault Key and unlocked this tab with the generated key.");
+                    setNotice(
+                      "Switched to User-Held Vault Key and unlocked this tab with the generated key.",
+                    );
                   } else {
-                    setNotice(`Vault encryption switched to ${VAULT_LABELS[updated.mode]}.`);
+                    setNotice(`Vault encryption switched to ${vaultLabels[updated.mode]}.`);
                   }
                 });
               }}
             >
-              <div className="stack gap-2">
-                <strong className="text-sm">Encryption mode</strong>
-                {(["kv", "env", "user"] as const).map((mode) => {
-                  const checked = selectedMode === mode;
-                  return (
-                    <label
-                      key={mode}
-                      className={`block cursor-pointer rounded-lg border p-3 transition-colors ${
-                        checked ? "border-ring bg-muted/60" : "border-border hover:bg-muted/30"
-                      }`}
-                    >
-                      <div className="flex items-start gap-2.5">
-                        <input
-                          type="radio"
-                          name="settingsVaultMode"
-                          value={mode}
-                          checked={checked}
-                          onChange={() => setSelectedMode(mode)}
-                          className="mt-1 accent-[var(--ring)]"
-                        />
-                        <div className="grow min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <strong className="text-sm">{VAULT_LABELS[mode]}</strong>
-                            {mode === "kv" && (
-                              <span className="rounded bg-background border px-1.5 py-0.5 text-[11px] text-muted-foreground">
-                                Recommended
-                              </span>
-                            )}
-                            {mode === status.mode && (
-                              <span className="rounded bg-background border px-1.5 py-0.5 text-[11px] text-muted-foreground">
-                                Current
-                              </span>
-                            )}
-                          </div>
-                          <small className="block mt-0.5">{VAULT_DESCRIPTIONS[mode]}</small>
-                        </div>
-                      </div>
-                    </label>
-                  );
-                })}
-              </div>
+              <VaultPicker mode={selectedMode} select={setSelectedMode} current={status.mode} />
 
               {selectedMode === "env" && (
-                <div className="inset stack gap-2 text-xs">
+                <div className="vault-secret stack">
                   {status.hasEnvSecret ? (
                     <span className="with-icon" style={{ color: "var(--positive)" }}>
                       <CheckCircle2 />
@@ -777,7 +715,7 @@ function VaultSettings() {
               )}
 
               {selectedMode === "user" && status.mode !== "user" && (
-                <div className="inset stack gap-2 text-xs">
+                <div className="vault-secret stack">
                   <strong>Save this user-held vault key before switching</strong>
                   <code className="block rounded bg-background border px-2.5 py-2 break-all text-foreground">
                     {generatedKey}
@@ -795,16 +733,15 @@ function VaultSettings() {
                     </Button>
                   </div>
                   <small className="block">
-                    Store this key in 1Password / Passkeys. Never stored on Cloudflare; daily IBKR cron sync
-                    will be skipped while in user-held mode.
+                    Save this key in your password manager. Unlock each new tab to refresh IBKR manually.
                   </small>
                 </div>
               )}
 
               {selectedMode !== status.mode && (
                 <small>
-                  Changing encryption modes changes the active key — re-save any connected IBKR, OpenRouter, or
-                  Firecrawl credentials afterwards if they fail to decrypt.
+                  Changing encryption modes changes the active key — re-save any connected IBKR, OpenRouter,
+                  or Firecrawl credentials afterwards if they fail to decrypt.
                 </small>
               )}
 
@@ -816,7 +753,11 @@ function VaultSettings() {
               )}
 
               <div className="actions">
-                <Button type="submit" variant="outline" disabled={action.busy || selectedMode === status.mode}>
+                <Button
+                  type="submit"
+                  variant={selectedMode === status.mode ? "outline" : "default"}
+                  disabled={action.busy || selectedMode === status.mode}
+                >
                   {action.busy ? <Busy>Saving…</Busy> : "Save vault mode"}
                 </Button>
               </div>

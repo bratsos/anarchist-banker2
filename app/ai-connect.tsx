@@ -1,31 +1,13 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Link } from "react-router";
-import {
-  ArrowUpRight,
-  Check,
-  CheckCircle2,
-  KeyRound,
-  Link2,
-  Plug,
-  RefreshCw,
-  Terminal,
-  Trash2,
-} from "lucide-react";
+import { Menu } from "@base-ui/react/menu";
+import { Tabs } from "@base-ui/react/tabs";
+import { ArrowUpRight, Check, ChevronDown, Copy, Eye, PencilLine, RefreshCw, Settings2 } from "lucide-react";
+import { AiProviderLogo, ClaudeLogo, OpenRouterLogo } from "./ai-logos.tsx";
 import { Button, buttonVariants } from "~/components/ui/button";
-import { cn } from "~/lib/utils";
-import {
-  errorText,
-  fetchAgentActivity,
-  fetchAiConnections,
-  revokeAiConnection,
-} from "./api.ts";
-import type {
-  AgentActivityItem,
-  AiConnection,
-  AiConnectionsResponse,
-  AiProvider,
-} from "./api.ts";
-import { Busy, CopyText, ErrorNotice, Modal, useAction } from "./ui.tsx";
+import { errorText, fetchAgentActivity, fetchAiConnections, revokeAiConnection } from "./api.ts";
+import type { AgentActivityItem, AiConnection, AiConnectionsResponse, AiProvider } from "./api.ts";
+import { Busy, ErrorNotice, Modal, useAction } from "./ui.tsx";
 
 export type AiFlow = "ask" | "categories" | "columns" | "recurring";
 
@@ -36,18 +18,14 @@ export type BuildPromptOptions = {
   remaining?: number;
 };
 
-/**
- * Builds a short (<320 char), zero-PII handoff prompt for any external AI client
- * connected to Anarchist Banker via MCP.
- */
+// Ask carries the user's draft. Review prompts refer to jobs instead of embedding records.
 export function buildPromptForFlow(flow: AiFlow, opts?: BuildPromptOptions): string {
   const idArg = opts?.jobId ? `, job_id="${opts.jobId}"` : "";
   switch (flow) {
     case "ask": {
-      const q = opts?.question?.trim();
-      if (q) {
-        const clipped = q.length > 165 ? q.slice(0, 162).trimEnd() + "…" : q;
-        return `Use Anarchist Banker: call household_brief first (fast overview), then show_view or transactions if needed to answer: "${clipped}"`;
+      const q = opts?.question;
+      if (q?.trim()) {
+        return `Use Anarchist Banker: call household_brief first (fast overview), then show_view or transactions if needed to answer: "${q}"`;
       }
       return "Use Anarchist Banker: call household_brief first (fast overview), then show_view or transactions if needed to summarize spending, categories, budget pace, and net worth.";
     }
@@ -63,18 +41,22 @@ export function buildPromptForFlow(flow: AiFlow, opts?: BuildPromptOptions): str
   }
 }
 
-export function inferProvider(connection: AiConnection): AiProvider {
-  if (connection.provider) return connection.provider;
+type Client = AiProvider | "codex";
+export type HandoffProvider = Client | "copy";
+
+export function inferProvider(connection: AiConnection): Client {
   const hay = `${connection.clientName} ${connection.clientId}`.toLowerCase();
+  if (hay.includes("codex")) return "codex";
+  if (connection.provider && connection.provider !== "other") return connection.provider;
   if (hay.includes("claude")) return "claude";
-  if (hay.includes("chatgpt") || hay.includes("openai") || hay.includes("codex")) return "chatgpt";
+  if (hay.includes("chatgpt") || hay.includes("openai")) return "chatgpt";
   if (hay.includes("antigravity") || hay.includes("agy") || hay.includes("gemini")) return "agy";
   if (hay.includes("muse")) return "muse";
   if (hay.includes("grok") || hay.includes("xai")) return "grok";
   return "other";
 }
 
-export function providerLabel(provider: AiProvider): string {
+export function providerLabel(provider: HandoffProvider): string {
   switch (provider) {
     case "claude":
       return "Claude";
@@ -86,6 +68,10 @@ export function providerLabel(provider: AiProvider): string {
       return "Meta Muse";
     case "grok":
       return "Grok";
+    case "codex":
+      return "Codex";
+    case "copy":
+      return "your AI";
     case "other":
       return "MCP client";
   }
@@ -121,10 +107,22 @@ function emit() {
   for (const listener of listeners) listener();
 }
 
+function refreshVisibleConnections() {
+  if (!document.hidden) void refreshAiConnections(true);
+}
+
 function subscribe(listener: () => void) {
   listeners.add(listener);
+  if (listeners.size === 1) {
+    window.addEventListener("focus", refreshVisibleConnections);
+    document.addEventListener("visibilitychange", refreshVisibleConnections);
+  }
   return () => {
     listeners.delete(listener);
+    if (!listeners.size) {
+      window.removeEventListener("focus", refreshVisibleConnections);
+      document.removeEventListener("visibilitychange", refreshVisibleConnections);
+    }
   };
 }
 
@@ -185,39 +183,13 @@ export function useAiConnections() {
 
 // --- Handoff URL helpers ---
 
-type WebProvider = "claude" | "chatgpt" | "muse" | "grok";
-
-const WEB_PROVIDERS: {
-  id: WebProvider;
-  name: string;
-  shortName: string;
-  url: (prompt: string) => string;
-}[] = [
-  {
-    id: "claude",
-    name: "Open in Claude",
-    shortName: "Claude",
-    url: (prompt) => `https://claude.ai/new?q=${encodeURIComponent(prompt)}`,
-  },
-  {
-    id: "chatgpt",
-    name: "Open in ChatGPT",
-    shortName: "ChatGPT",
-    url: (prompt) => `https://chatgpt.com/?q=${encodeURIComponent(prompt)}`,
-  },
-  {
-    id: "muse",
-    name: "Open in Muse",
-    shortName: "Muse",
-    url: (prompt) => `https://muse.ai/?prompt=${encodeURIComponent(prompt)}`,
-  },
-  {
-    id: "grok",
-    name: "Open in Grok",
-    shortName: "Grok",
-    url: (prompt) => `https://grok.com/?q=${encodeURIComponent(prompt)}`,
-  },
-];
+export const webUrls = {
+  claude: (prompt: string) => `https://claude.ai/new?q=${encodeURIComponent(prompt)}`,
+  chatgpt: (prompt: string) => `https://chatgpt.com/?q=${encodeURIComponent(prompt)}`,
+  muse: (prompt: string) => `https://muse.ai/?prompt=${encodeURIComponent(prompt)}`,
+  grok: (prompt: string) => `https://grok.com/?q=${encodeURIComponent(prompt)}`,
+};
+export const webClients = Object.keys(webUrls) as (keyof typeof webUrls)[];
 
 const shortDateTime = new Intl.DateTimeFormat("en-GB", {
   month: "short",
@@ -234,14 +206,173 @@ export type ConnectAiModalProps = {
   onConnected?: (connection: AiConnection) => void;
 };
 
-type SetupTab = "claude" | "chatgpt" | "cli" | "muse-grok";
+export function useCopy() {
+  const [result, setResult] = useState<{ feedback: "copied" } | { feedback: "manual"; value: string }>();
+  useEffect(() => {
+    if (result?.feedback !== "copied") return;
+    const timer = window.setTimeout(() => setResult(undefined), 2500);
+    return () => window.clearTimeout(timer);
+  }, [result]);
+  async function copy(value: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      setResult({ feedback: "copied" });
+      return true;
+    } catch {
+      setResult({ feedback: "manual", value });
+      return false;
+    }
+  }
+  return {
+    feedback: result?.feedback,
+    manualText: result?.feedback === "manual" ? result.value : undefined,
+    reset: () => setResult(undefined),
+    copy,
+  };
+}
+
+function CopyLine({ label, value, provider }: { label: string; value: string; provider?: Client }) {
+  const { copy, feedback } = useCopy();
+  return (
+    <div className="ai-command">
+      <span>
+        {provider && <AiProviderLogo provider={provider} size={16} />}
+        {label}
+      </span>
+      <div>
+        <code tabIndex={0}>{value}</code>
+        <Button
+          size="sm"
+          type="button"
+          variant="ghost"
+          aria-label={"Copy " + label}
+          onClick={() => void copy(value)}
+        >
+          {feedback === "copied" ? <Check /> : <Copy />}
+          <span aria-live="polite">{feedback === "copied" ? "Copied" : "Copy"}</span>
+        </Button>
+      </div>
+      {feedback === "manual" && (
+        <textarea
+          aria-label={"Copy " + label + " manually"}
+          readOnly
+          value={value}
+          onFocus={(e) => e.target.select()}
+        />
+      )}
+    </div>
+  );
+}
+
+export function ConnectedClients({
+  connections,
+  activity,
+}: {
+  connections: AiConnection[];
+  activity?: AgentActivityItem[];
+}) {
+  const action = useAction();
+  return (
+    <div className="ai-clients">
+      {connections.map((client) => {
+        const provider = inferProvider(client);
+        const name = client.clientName || providerLabel(provider);
+        // Activity only identifies a client by name, so show grant time for ambiguous names.
+        const last =
+          connections.filter((c) => c.clientName === name).length === 1
+            ? activity?.find((item) => item.clientName === name && item.createdAt >= client.createdAt)
+            : undefined;
+        return (
+          <div key={client.grantId} className="line">
+            <span className="icon-well">
+              <AiProviderLogo provider={provider} size={20} />
+            </span>
+            <div className="grow">
+              <strong>{name}</strong>{" "}
+              <span className="status-badge" data-active="true">
+                <span className="sr-only">Connected</span>
+              </span>
+              <small className="block">
+                {last
+                  ? "Last used " + shortDateTime.format(last.createdAt)
+                  : "Connected " + shortDateTime.format(client.createdAt)}
+                {client.scope?.length ? " · " + client.scope.join(", ") : ""}
+              </small>
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="quiet-remove"
+              disabled={action.busy}
+              aria-label={"Revoke " + name}
+              onClick={() =>
+                action.run(async () => {
+                  await revokeAiConnection(client.grantId);
+                  await refreshAiConnections(true);
+                })
+              }
+            >
+              Revoke
+            </Button>
+          </div>
+        );
+      })}
+      {action.error}
+    </div>
+  );
+}
+
+export function AgentActivity({ items }: { items: AgentActivityItem[] }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <div className="ai-log">
+      {(expanded ? items : items.slice(0, 6)).map((item) => {
+        const Icon = item.mutated ? PencilLine : Eye;
+        const line = (
+          <>
+            <Icon aria-hidden />
+            <span>
+              <span className="sr-only">{item.mutated ? "Write" : "Read"}</span>
+              <code>{item.tool}</code>
+              {item.clientName && <small>{item.clientName}</small>}
+            </span>
+            <time dateTime={new Date(item.createdAt).toISOString()}>
+              {shortDateTime.format(item.createdAt)}
+            </time>
+          </>
+        );
+        return item.summary || item.reason ? (
+          <details key={item.id}>
+            <summary>
+              {line}
+              <ChevronDown aria-hidden />
+            </summary>
+            <p>{item.summary}</p>
+            {item.reason && item.reason !== item.summary && <p>{item.reason}</p>}
+          </details>
+        ) : (
+          <div key={item.id}>{line}</div>
+        );
+      })}
+      {items.length > 6 && (
+        <button
+          className="text-link"
+          type="button"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+        >
+          {expanded ? "Show fewer" : `Show all ${items.length} events`}
+        </button>
+      )}
+    </div>
+  );
+}
 
 export function ConnectAiModal({ open, onClose, onConnected }: ConnectAiModalProps) {
   const { connections, mcpUrl, startMdUrl, error: connError } = useAiConnections();
-  const [tab, setTab] = useState<SetupTab>("claude");
   const [activity, setActivity] = useState<AgentActivityItem[]>([]);
   const [activityLoaded, setActivityLoaded] = useState(false);
-  const action = useAction();
   const seenGrantsRef = useRef<Set<string> | null>(null);
   const onConnectedRef = useRef(onConnected);
   useEffect(() => {
@@ -320,315 +451,138 @@ export function ConnectAiModal({ open, onClose, onConnected }: ConnectAiModalPro
 
   return (
     <Modal title="Connect your AI subscription" close={onClose} wide>
-      <div className="stack">
-        <p className="muted">
-          Use Claude, ChatGPT, Antigravity (AGY), Meta Muse, Grok, Claude Code, or Codex directly with your
-          household data via OAuth 2.1 MCP — no OpenRouter API key needed.
-        </p>
-
-        <div className="segmented flex-wrap" role="tablist" aria-label="AI client setup">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "claude"}
-            aria-pressed={tab === "claude"}
-            onClick={() => setTab("claude")}
-          >
-            Claude
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "chatgpt"}
-            aria-pressed={tab === "chatgpt"}
-            onClick={() => setTab("chatgpt")}
-          >
-            ChatGPT
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "cli"}
-            aria-pressed={tab === "cli"}
-            onClick={() => setTab("cli")}
-          >
-            AGY / CLI
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "muse-grok"}
-            aria-pressed={tab === "muse-grok"}
-            onClick={() => setTab("muse-grok")}
-          >
-            Muse &amp; Grok
-          </button>
-        </div>
-
-        {tab === "claude" && (
-          <div className="inset stack">
-            <div className="stack gap-2">
-              <div className="flex items-start gap-2.5">
-                <span className="mt-0.5 inline-grid size-5 shrink-0 place-items-center rounded-full bg-background border text-xs font-semibold">
-                  1
-                </span>
-                <div className="stack gap-2 grow">
-                  <div>
-                    <strong>Add Anarchist Banker to Claude</strong>
-                    <small className="block">
-                      Opens Claude’s Custom Connector dialog with your MCP URL pre-filled, then click{" "}
-                      <strong>Add</strong>.
-                    </small>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <a
-                      href={claudeAddUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className={buttonVariants({ size: "sm" })}
-                    >
-                      Add to Claude
-                      <ArrowUpRight />
-                    </a>
-                    <CopyText value={mcpUrl} label="Copy /mcp URL" />
-                  </div>
+      <div className="stack ai-setup">
+        <p className="muted">Choose a client and approve access to your household. No API key required.</p>
+        <Tabs.Root defaultValue="claude">
+          <Tabs.List className="ai-tabs" aria-label="AI client setup">
+            <Tabs.Tab value="claude">
+              <ClaudeLogo />
+              Claude
+            </Tabs.Tab>
+            <Tabs.Tab value="chatgpt">
+              <AiProviderLogo provider="chatgpt" />
+              ChatGPT
+            </Tabs.Tab>
+            <Tabs.Tab value="cli">
+              <AiProviderLogo provider="agy" />
+              AGY / CLI
+            </Tabs.Tab>
+            <Tabs.Tab value="muse-grok">
+              <AiProviderLogo provider="muse" />
+              <AiProviderLogo provider="grok" />
+              Muse &amp; Grok
+            </Tabs.Tab>
+          </Tabs.List>
+          <Tabs.Panel value="claude" className="ai-instructions">
+            <ol className="connect-steps">
+              <li data-done={claudeConnected}>
+                <span>{claudeConnected ? <Check /> : 1}</span>
+                <div>
+                  <h3>Add to Claude</h3>
+                  <p>
+                    Confirm the prefilled connector details with <strong>Add</strong>.
+                  </p>
+                  <a
+                    href={claudeAddUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-slot="button"
+                    className={buttonVariants({ variant: claudeConnected ? "outline" : "default" })}
+                  >
+                    <ClaudeLogo tone={claudeConnected ? "brand" : "current"} />
+                    Add to Claude <ArrowUpRight />
+                  </a>
                 </div>
-              </div>
-
-              <div className="border-t pt-3 flex items-start gap-2.5">
-                <span className="mt-0.5 inline-grid size-5 shrink-0 place-items-center rounded-full bg-background border text-xs font-semibold">
-                  2
-                </span>
-                <div className="stack gap-1.5 grow">
-                  <div>
-                    <strong>Click Connect in Claude’s connector list</strong>
-                    <small className="block">
-                      Claude adds custom connectors in two steps — click <strong>Connect</strong> beside{" "}
-                      <strong>Anarchist Banker</strong> and approve access.
-                    </small>
-                  </div>
-                  <div className="pt-1">
-                    {claudeConnected ? (
-                      <span className="with-icon text-sm" style={{ color: "var(--positive)" }}>
-                        <CheckCircle2 />
-                        Connected to Claude
-                      </span>
-                    ) : (
-                      <span className="text-xs text-muted-foreground">
-                        <Busy>Waiting for Claude connection…</Busy>
-                      </span>
-                    )}
-                  </div>
+              </li>
+              <li data-done={claudeConnected}>
+                <span>{claudeConnected ? <Check /> : 2}</span>
+                <div>
+                  <h3>Click Connect in Claude</h3>
+                  <p>Find Anarchist Banker in your connectors, then approve access.</p>
+                  <span className="status-badge" role="status" data-active={claudeConnected}>
+                    {claudeConnected ? "Connected to Claude" : "Waiting for Claude"}
+                  </span>
                 </div>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {tab === "chatgpt" && (
-          <div className="inset stack">
-            <div>
-              <strong>ChatGPT (Plus, Pro, or Team)</strong>
-              <small className="block mt-1">
-                Connect via ChatGPT’s built-in MCP Connectors (Developer Mode).
-              </small>
-            </div>
-            <ol className="list-decimal pl-5 space-y-1.5 text-sm">
-              <li>
-                Open ChatGPT → <strong>Settings → Connectors</strong> (enable{" "}
-                <strong>Developer Mode</strong> under Advanced if needed) → <strong>Create</strong>.
               </li>
-              <li>
-                Name it <strong>Anarchist Banker</strong>, paste the MCP URL below, and choose{" "}
-                <strong>OAuth</strong> authentication.
-              </li>
-              <li>Click Connect and approve access in Anarchist Banker.</li>
             </ol>
-            <div className="flex flex-wrap items-center gap-2">
-              <CopyText value={mcpUrl} label="Copy /mcp URL" />
-              <CopyText value={startPrompt} label="Copy START.md setup prompt" />
-            </div>
-            <div className="pt-1">
-              {chatgptConnected ? (
-                <span className="with-icon text-sm" style={{ color: "var(--positive)" }}>
-                  <CheckCircle2 />
-                  Connected to ChatGPT
-                </span>
-              ) : (
-                <span className="text-xs text-muted-foreground">
-                  <Busy>Waiting for ChatGPT connection…</Busy>
-                </span>
-              )}
-            </div>
-          </div>
-        )}
-
-        {tab === "cli" && (
-          <div className="inset stack">
+          </Tabs.Panel>
+          <Tabs.Panel value="chatgpt" className="ai-instructions">
+            <ol className="connect-steps">
+              <li>
+                <span>1</span>
+                <div>
+                  <h3>Create a connector in ChatGPT</h3>
+                  <p>Open Settings → Connectors → Create. Enable Developer Mode under Advanced if needed.</p>
+                </div>
+              </li>
+              <li data-done={chatgptConnected}>
+                <span>{chatgptConnected ? <Check /> : 2}</span>
+                <div>
+                  <h3>Connect Anarchist Banker</h3>
+                  <p>Paste the MCP URL below, choose OAuth, then click Connect and approve access.</p>
+                  <span className="status-badge" role="status" data-active={chatgptConnected}>
+                    {chatgptConnected ? "Connected to ChatGPT" : "Waiting for ChatGPT"}
+                  </span>
+                </div>
+              </li>
+            </ol>
+            <CopyLine label="START.md setup prompt" value={startPrompt} />
+          </Tabs.Panel>
+          <Tabs.Panel value="cli" className="ai-instructions">
+            <p>Paste the setup prompt into your agent or run a command in your terminal.</p>
+            <CopyLine label="Antigravity (AGY) · setup prompt" value={startPrompt} provider="agy" />
+            <CopyLine label="Claude Code" value={claudeCodeCmd} provider="claude" />
+            <CopyLine label="Codex CLI" value={codexCmd} provider="codex" />
+            <CopyLine label="START.md URL" value={startMdUrl} />
+          </Tabs.Panel>
+          <Tabs.Panel value="muse-grok" className="ai-instructions">
             <div>
-              <strong>Antigravity (AGY), Claude Code &amp; Codex</strong>
-              <small className="block mt-1">
-                Paste the self-bootstrapping <code>START.md</code> prompt into any agent, or register the
-                remote MCP endpoint directly.
-              </small>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <CopyText value={startPrompt} label="Copy START.md setup prompt" />
-              <CopyText value={mcpUrl} label="Copy /mcp URL" />
-            </div>
-            <div className="stack gap-2 pt-1 text-xs">
-              <div>
-                <small className="block mb-1 font-medium text-foreground">Claude Code</small>
-                <div className="flex flex-wrap items-center gap-2">
-                  <code className="rounded bg-background border px-2 py-1 break-all grow">{claudeCodeCmd}</code>
-                  <CopyText value={claudeCodeCmd} label="Copy" />
-                </div>
-              </div>
-              <div>
-                <small className="block mb-1 font-medium text-foreground">Codex CLI</small>
-                <div className="flex flex-wrap items-center gap-2">
-                  <code className="rounded bg-background border px-2 py-1 break-all grow">{codexCmd}</code>
-                  <CopyText value={codexCmd} label="Copy" />
-                </div>
-              </div>
-              <div>
-                <small className="block font-medium text-foreground">Antigravity (AGY)</small>
-                <small className="block">
-                  Paste the <code>START.md</code> setup prompt above into AGY, or add <code>{mcpUrl}</code> as
-                  a Streamable HTTP MCP server.
-                </small>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {tab === "muse-grok" && (
-          <div className="inset stack">
-            <div className="stack gap-2">
-              <div>
-                <strong>Meta Muse</strong>
-                <small className="block mt-0.5">
-                  Add <code>{mcpUrl}</code> as an MCP connector or paste the <code>START.md</code> setup prompt.
-                </small>
-              </div>
-              <p className="note text-xs">
-                <strong>Muse web note:</strong> If Meta Muse CLI or desktop pauses on OAuth login, complete the
-                connector sign-in once in your browser on{" "}
-                <a href="https://muse.ai" target="_blank" rel="noreferrer" className="text-link">
-                  muse.ai
-                </a>{" "}
-                first — Muse will then reuse the authorized connection everywhere.
+              <h3 className="with-icon">
+                <AiProviderLogo provider="muse" />
+                Meta Muse
+              </h3>
+              <p>
+                Add the MCP URL as a connector. If sign-in pauses, finish authorizing in{" "}
+                <a className="text-link" href="https://muse.ai" target="_blank" rel="noopener noreferrer">
+                  Muse on the web
+                </a>
+                .
               </p>
             </div>
-            <div className="border-t pt-3">
-              <strong>Grok</strong>
-              <small className="block mt-0.5">
-                Add <code>{mcpUrl}</code> in Grok’s MCP connectors or paste the <code>START.md</code> setup
-                prompt in a new Grok chat.
-              </small>
+            <div>
+              <h3 className="with-icon">
+                <AiProviderLogo provider="grok" />
+                Grok
+              </h3>
+              <p>Use the MCP URL in Connectors or paste the setup prompt in a new chat.</p>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <CopyText value={startPrompt} label="Copy START.md setup prompt" />
-              <CopyText value={mcpUrl} label="Copy /mcp URL" />
-            </div>
-          </div>
-        )}
-
-        <div className="rounded-lg border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="min-w-0">
-            <small className="block">MCP endpoint</small>
-            <code className="break-all text-foreground">{mcpUrl}</code>
-          </div>
-          <a href={startMdUrl} target="_blank" rel="noreferrer" className="with-icon text-link text-xs">
-            View START.md
-            <ArrowUpRight className="size-3.5" />
+            <CopyLine label="START.md setup prompt" value={startPrompt} />
+          </Tabs.Panel>
+        </Tabs.Root>
+        <CopyLine label="MCP URL" value={mcpUrl} />
+        <div className="split">
+          <a href={startMdUrl} target="_blank" rel="noopener noreferrer" className="with-icon text-link">
+            View START.md <ArrowUpRight />
           </a>
+          <button className="with-icon muted" type="button" onClick={() => void refreshAiConnections(true)}>
+            <RefreshCw /> Refresh
+          </button>
         </div>
-
         <ErrorNotice message={connError} />
-        {action.error}
-
-        <div className="stack gap-2">
-          <div className="split">
+        {!!connections.length && (
+          <section className="ai-section">
             <h3>Connected AI clients</h3>
-            <span className="status-badge" data-active={connections.length > 0}>
-              {connections.length > 0 ? `${connections.length} active` : "None connected"}
-            </span>
-          </div>
-          {connections.length > 0 ? (
-            <div className="border-t">
-              {connections.map((conn) => {
-                const provider = inferProvider(conn);
-                return (
-                  <div key={conn.grantId} className="line">
-                    <div className="grow">
-                      <strong>{conn.clientName || providerLabel(provider)}</strong>
-                      <small className="block">
-                        {providerLabel(provider)}
-                        {conn.createdAt ? " · Connected " + shortDateTime.format(conn.createdAt) : ""}
-                        {conn.scope?.length ? " · " + conn.scope.join(", ") : ""}
-                      </small>
-                    </div>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={action.busy}
-                      onClick={() =>
-                        action.run(async () => {
-                          await revokeAiConnection(conn.grantId);
-                          await refreshAiConnections(true);
-                        })
-                      }
-                    >
-                      <Trash2 />
-                      Revoke
-                    </Button>
-                  </div>
-                );
-              })}
-            </div>
-          ) : (
-            <small>No AI clients have been authorized yet. Complete Step 2 above to connect.</small>
-          )}
-        </div>
-
+            <ConnectedClients connections={connections} activity={activity} />
+          </section>
+        )}
         {activityLoaded && activity.length > 0 && (
-          <details className="border-t pt-3">
-            <summary>Recent agent activity ({activity.length})</summary>
-            <div className="mt-2 max-h-48 overflow-y-auto">
-              {activity.slice(0, 10).map((item) => (
-                <div key={item.id} className="line py-2">
-                  <div className="grow">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <code className="text-xs font-medium">{item.tool}</code>
-                      {item.mutated && (
-                        <span className="rounded px-1.5 py-0.5 text-[11px] bg-muted text-foreground">
-                          Write
-                        </span>
-                      )}
-                      {item.clientName && <small>{item.clientName}</small>}
-                    </div>
-                    <small className="block">{item.summary || item.reason}</small>
-                  </div>
-                  <small className="shrink-0">{shortDateTime.format(item.createdAt)}</small>
-                </div>
-              ))}
-            </div>
+          <details className="ai-section">
+            <summary>Agent activity ({activity.length})</summary>
+            <AgentActivity items={activity} />
           </details>
         )}
-
         <div className="actions">
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={() => void refreshAiConnections(true)}
-          >
-            <RefreshCw />
-            Refresh
-          </Button>
-          <Button type="button" variant="outline" onClick={onClose}>
+          <Button type="button" variant={claudeConnected ? "default" : "outline"} onClick={onClose}>
             Done
           </Button>
         </div>
@@ -637,19 +591,32 @@ export function ConnectAiModal({ open, onClose, onConnected }: ConnectAiModalPro
   );
 }
 
-// --- AiHandoffBar ---
+const verbs: Record<AiFlow, string> = {
+  ask: "Ask",
+  categories: "Categorize",
+  columns: "Map columns",
+  recurring: "Review bills",
+};
 
 export type AiHandoffBarProps = {
   flow: AiFlow;
   prompt: string;
   jobId?: string;
-  onLaunched?: (provider: AiProvider | "copy") => void;
+  onLaunched?: (provider: HandoffProvider) => void;
   onOpenConnect?: () => void;
   hasOpenRouter?: boolean;
   onRunOpenRouter?: () => void;
   openRouterLabel?: string;
   openRouterBusy?: boolean;
+  showInlineRun?: boolean;
   compact?: boolean;
+  emphasis?: "primary" | "secondary";
+  primaryLabel?: string;
+  waitingFor?: string;
+  onCheck?: () => void;
+  onCancel?: () => void;
+  onRetry?: () => void;
+  failed?: boolean;
 };
 
 export function AiHandoffBar({
@@ -662,164 +629,187 @@ export function AiHandoffBar({
   onRunOpenRouter,
   openRouterLabel,
   openRouterBusy,
-  compact = false,
+  showInlineRun = true,
+  compact,
+  emphasis = "primary",
+  primaryLabel,
+  waitingFor,
+  onCheck,
+  onCancel,
+  onRetry,
+  failed,
 }: AiHandoffBarProps) {
-  const { connections } = useAiConnections();
-  const [copied, setCopied] = useState(false);
-  const [showMore, setShowMore] = useState(false);
+  const { connections, loaded } = useAiConnections();
+  const { feedback, copy } = useCopy();
   const [connectOpen, setConnectOpen] = useState(false);
-  const copyTimer = useRef<number | undefined>(undefined);
+  const client = connections.length ? inferProvider(connections[0]) : undefined;
+  const variant = emphasis === "primary" ? "default" : "outline";
+  const size = compact ? "sm" : "default";
+  // Never expose a queue link or copy action before its job has been created.
+  const ready = flow === "ask" || !!jobId;
+  const message = prompt.trim() || buildPromptForFlow(flow, { jobId });
+  const run = hasOpenRouter && onRunOpenRouter;
+  const routerLabel = run && openRouterLabel ? openRouterLabel : "Use OpenRouter API key";
+  const setup = onOpenConnect ?? (() => setConnectOpen(true));
+  const web = webClients.find((id) => id === client);
 
-  useEffect(() => {
-    return () => {
-      if (copyTimer.current) window.clearTimeout(copyTimer.current);
-    };
-  }, []);
-
-  const effectivePrompt = prompt.trim() || buildPromptForFlow(flow, { jobId });
-  const connectedProviders = new Set<AiProvider>(connections.map((c) => inferProvider(c)));
-  const connectedWeb = WEB_PROVIDERS.filter((p) => connectedProviders.has(p.id));
-  const otherWeb = WEB_PROVIDERS.filter((p) => !connectedProviders.has(p.id));
-  const hasConnected = connections.length > 0;
-
-  function openConnect() {
-    if (onOpenConnect) onOpenConnect();
-    else setConnectOpen(true);
+  async function copyPrompt(provider: Client) {
+    if (await copy(message)) onLaunched?.(provider);
   }
-
-  function handleCopy() {
-    if (navigator.clipboard) {
-      void navigator.clipboard.writeText(effectivePrompt).then(
-        () => {
-          setCopied(true);
-          if (copyTimer.current) window.clearTimeout(copyTimer.current);
-          copyTimer.current = window.setTimeout(() => setCopied(false), 2500);
-        },
-        () => undefined,
-      );
-    }
-    onLaunched?.(connectedProviders.has("agy") ? "agy" : "copy");
-  }
-
-  const primaryWeb = connectedWeb.length > 0 ? connectedWeb : WEB_PROVIDERS.slice(0, 2);
-  const secondaryWeb = connectedWeb.length > 0 ? otherWeb : WEB_PROVIDERS.slice(2);
 
   return (
-    <div
-      className={cn(
-        compact
-          ? "flex flex-wrap items-center gap-2"
-          : "rounded-lg border bg-background/70 p-3 stack gap-2.5",
+    <div className="ai-handoff">
+      {feedback === "copied" && (
+        <span className="ai-confirm" role="status">
+          <Check /> Copied
+        </span>
       )}
-    >
-      {!compact && (
-        <div className="split">
-          <span className="with-icon text-xs text-muted-foreground">
-            <Plug className="size-3.5" />
-            {hasConnected ? (
-              <>
-                Connected:{" "}
-                <strong className="text-foreground">
-                  {[...connectedProviders].map(providerLabel).join(", ")}
-                </strong>
-              </>
-            ) : (
-              "Use your existing AI subscription (no API key)"
-            )}
+      {waitingFor ? (
+        <div className="ai-wait">
+          <span role="status">
+            Waiting for {waitingFor}… <small>Syncing every 2s</small>
           </span>
-          <button type="button" className="text-link text-xs" onClick={openConnect}>
-            {hasConnected ? "Manage AI" : "Connect AI"}
-          </button>
-        </div>
-      )}
-
-      <div className="flex flex-wrap items-center gap-2">
-        {!hasConnected && (
-          <Button type="button" size="sm" onClick={openConnect}>
-            <Link2 />
-            Connect Claude / ChatGPT / AGY
-          </Button>
-        )}
-
-        {primaryWeb.map((provider, index) => (
-          <a
-            key={provider.id}
-            href={provider.url(effectivePrompt)}
-            target="_blank"
-            rel="noreferrer"
-            onClick={() => onLaunched?.(provider.id)}
-            className={buttonVariants({
-              variant: hasConnected && index === 0 ? "default" : "outline",
-              size: "sm",
-            })}
-          >
-            {compact ? provider.shortName : provider.name}
-            <ArrowUpRight />
-          </a>
-        ))}
-
-        <Button type="button" variant="outline" size="sm" onClick={handleCopy}>
-          {copied ? <Check /> : <Terminal />}
-          {copied ? "Copied prompt" : compact ? "Copy for AGY / Codex" : "Copy for AGY / Codex"}
-        </Button>
-
-        {(showMore || !compact) &&
-          secondaryWeb.map((provider) => (
-            <a
-              key={provider.id}
-              href={provider.url(effectivePrompt)}
-              target="_blank"
-              rel="noreferrer"
-              onClick={() => onLaunched?.(provider.id)}
-              className={buttonVariants({ variant: "ghost", size: "sm" })}
-            >
-              {provider.shortName}
-              <ArrowUpRight />
-            </a>
-          ))}
-
-        {compact && secondaryWeb.length > 0 && !showMore && (
-          <Button type="button" variant="ghost" size="sm" onClick={() => setShowMore(true)}>
-            More AIs
-          </Button>
-        )}
-
-        {compact && hasConnected && (
-          <Button type="button" variant="ghost" size="sm" onClick={openConnect}>
-            <Plug />
-            Connect
-          </Button>
-        )}
-
-        {hasOpenRouter && onRunOpenRouter && (
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={openRouterBusy}
-            onClick={onRunOpenRouter}
-          >
-            {openRouterBusy ? (
-              <Busy>{openRouterLabel || "Running…"}</Busy>
-            ) : (
-              <>
-                <KeyRound />
-                {openRouterLabel || "Use OpenRouter key"}
-              </>
+          <div>
+            {onCheck && (
+              <Button type="button" size="sm" variant="ghost" onClick={onCheck}>
+                <RefreshCw /> Check now
+              </Button>
             )}
-          </Button>
-        )}
+            {flow === "columns" && onRetry && (
+              <Button type="button" size="sm" variant="ghost" onClick={onRetry}>
+                Retry
+              </Button>
+            )}
+            {onCancel && (
+              <Button type="button" size="sm" variant="ghost" onClick={onCancel}>
+                Cancel
+              </Button>
+            )}
+          </div>
+        </div>
+      ) : (
+        <>
+          {!loaded ? (
+            <Button type="button" variant={variant} size={size} disabled>
+              <Busy>Checking connections…</Busy>
+            </Button>
+          ) : !client ? (
+            <Button type="button" variant={variant} size={size} onClick={setup}>
+              <span className="ai-marks">
+                <ClaudeLogo size={15} />
+                <AiProviderLogo provider="chatgpt" size={15} />
+                <AiProviderLogo provider="agy" size={15} />
+              </span>
+              Connect AI
+            </Button>
+          ) : !ready ? (
+            <Button
+              type="button"
+              variant={variant}
+              size={size}
+              disabled={!failed || !onRetry}
+              onClick={onRetry}
+            >
+              {failed ? "Retry AI setup" : <Busy>Preparing…</Busy>}
+            </Button>
+          ) : web ? (
+            <a
+              data-slot="button"
+              href={webUrls[web](message)}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={() => onLaunched?.(web)}
+              className={buttonVariants({ variant, size })}
+            >
+              <AiProviderLogo provider={web} tone={emphasis === "primary" ? "current" : "brand"} />
+              {primaryLabel ?? verbs[flow]} in {providerLabel(web)} <ArrowUpRight />
+            </a>
+          ) : (
+            <Button type="button" variant={variant} size={size} onClick={() => void copyPrompt(client)}>
+              <AiProviderLogo provider={client} tone={emphasis === "primary" ? "current" : "brand"} />
+              Copy for {providerLabel(client)} <Copy />
+            </Button>
+          )}
 
-        {!hasOpenRouter && !compact && (
-          <Link to="/settings#ai" className="text-link text-xs ml-auto">
-            Or use OpenRouter API key
-          </Link>
-        )}
-      </div>
-
-      {!onOpenConnect && (
-        <ConnectAiModal open={connectOpen} onClose={() => setConnectOpen(false)} />
+          {client ? (
+            <Menu.Root modal={false}>
+              <Menu.Trigger className="ai-trigger">
+                Other AI <ChevronDown aria-hidden />
+              </Menu.Trigger>
+              <Menu.Portal>
+                <Menu.Positioner className="ai-positioner" align="end" sideOffset={5} collisionPadding={10}>
+                  <Menu.Popup className="ai-menu" aria-label="Other AI">
+                    {ready && (
+                      <>
+                        {webClients.map((id) => (
+                          <Menu.LinkItem
+                            key={id}
+                            href={webUrls[id](message)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            closeOnClick
+                            onClick={() => onLaunched?.(id)}
+                          >
+                            <AiProviderLogo provider={id} />
+                            {providerLabel(id)} <ArrowUpRight />
+                          </Menu.LinkItem>
+                        ))}
+                        {(["agy", "codex"] as const).map((id) => (
+                          <Menu.Item key={id} onClick={() => void copyPrompt(id)}>
+                            <AiProviderLogo provider={id} />
+                            {id === "agy" ? "Antigravity (AGY)" : "Codex"}
+                            <small>Copy prompt</small>
+                          </Menu.Item>
+                        ))}
+                        <Menu.Separator />
+                      </>
+                    )}
+                    {run ? (
+                      <Menu.Item disabled={openRouterBusy} onClick={run}>
+                        <OpenRouterLogo />
+                        {routerLabel}
+                      </Menu.Item>
+                    ) : (
+                      <Menu.LinkItem render={<Link to="/settings#ai" />} closeOnClick>
+                        <OpenRouterLogo />
+                        {hasOpenRouter ? "OpenRouter settings" : routerLabel}
+                      </Menu.LinkItem>
+                    )}
+                    <Menu.Item onClick={setup}>
+                      <Settings2 />
+                      Manage AI connections…
+                    </Menu.Item>
+                  </Menu.Popup>
+                </Menu.Positioner>
+              </Menu.Portal>
+            </Menu.Root>
+          ) : run && showInlineRun ? (
+            <button type="button" className="ai-alternate" disabled={openRouterBusy} onClick={run}>
+              {routerLabel}
+            </button>
+          ) : null}
+          {loaded && !hasOpenRouter && (!client || flow === "ask") && (
+            <Link className="ai-alternate" to="/settings#ai">
+              or use OpenRouter API key
+            </Link>
+          )}
+          {openRouterBusy && <Busy>Running…</Busy>}
+          {failed && !client && onRetry && (
+            <button type="button" className="text-link" onClick={onRetry}>
+              Retry AI setup
+            </button>
+          )}
+        </>
       )}
+      {feedback === "manual" && (
+        <textarea
+          readOnly
+          aria-label="Copy AI prompt manually"
+          value={message}
+          onFocus={(e) => e.target.select()}
+        />
+      )}
+      {connectOpen && <ConnectAiModal open onClose={() => setConnectOpen(false)} />}
     </div>
   );
 }

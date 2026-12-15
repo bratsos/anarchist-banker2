@@ -1,22 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, Globe, RefreshCw, Sparkles, Undo2, Wand2 } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Check, ChevronDown, Globe, Undo2, Wand2 } from "lucide-react";
 import { Link, useLocation } from "react-router";
-import { Button } from "~/components/ui/button";
+import { Button, buttonVariants } from "~/components/ui/button";
 import type { Decision } from "../core/ai.ts";
 import type { Entry, Filter, Ledger } from "../core/ledger.ts";
 import type { Book, MerchantMatch } from "../core/model.ts";
 import type { CategoryAnswer, SavedReview } from "../core/merchants.ts";
 import { money } from "../core/money.ts";
-import {
-  categoryBatchSize,
-  categoryChoices,
-  categoryGroups,
-  reviewSize,
-} from "../core/review.ts";
+import { categoryBatchSize, categoryChoices, categoryGroups, reviewSize } from "../core/review.ts";
 import type { CategorySuggestion, PayeeGroup } from "../core/review.ts";
 import { AiHandoffBar, buildPromptForFlow, providerLabel } from "./ai-connect.tsx";
 import { api, createAiJob, getAiJob } from "./api.ts";
-import type { AiJob, AiProvider } from "./api.ts";
+import type { AiJob } from "./api.ts";
+import { createReviewStore } from "./review-state.ts";
 import { link, useBook } from "./book.tsx";
 import { merchantTerms, MerchantSource, SearchPreview } from "./merchant-search.tsx";
 import { Busy, Modal, useAction } from "./ui.tsx";
@@ -64,7 +60,10 @@ function buildCategoriesJobPayload(
       ...(descs[0] ? { sampleDescription: descs[0] } : {}),
       ...(descs.length ? { sampleDescriptions: descs } : {}),
       sampleAmounts: g.rows.slice(0, 4).map((r) => money(Math.abs(r.cents), r.currency)),
-      dates: g.rows.map((r) => r.date).sort().slice(-6),
+      dates: g.rows
+        .map((r) => r.date)
+        .sort()
+        .slice(-6),
       accounts: [...new Set(g.rows.map((r) => r.account))].slice(0, 4),
       previousCategories: g.previous,
       ...(includeEntries
@@ -140,26 +139,47 @@ export function SuggestedCategories({ rows }: { rows: Entry[] }) {
   );
 }
 
-export function CategoryReview({ rows, filter }: { rows: Entry[]; filter?: Filter }) {
-  const { book, ledger, ai, firecrawl, refresh, act } = useBook();
+type CategorySession = {
+  job: AiJob | null;
+  fingerprint: string;
+  preparing: boolean;
+  failed: boolean;
+  waitingFor?: string;
+  batchDone?: { saved: number; remaining: number; suggestedAt?: number };
+  launchedIds?: Set<string>;
+};
+
+export function createCategorySession() {
+  return createReviewStore<CategorySession>({ job: null, fingerprint: "", preparing: false, failed: false });
+}
+
+type CategoryProps = {
+  filter?: Filter;
+  step?: number;
+  session?: ReturnType<typeof createCategorySession>;
+} & ({ rows: Entry[]; groups?: never } | { rows?: never; groups: PayeeGroup[] });
+
+export function CategoryReview({ rows, groups: imported, filter, step, session: existing }: CategoryProps) {
+  const { book, ledger, ai, firecrawl, refresh } = useBook();
   const location = useLocation();
   const model = ai?.categories;
   const opening = useAction();
   const undoing = useAction();
   const [review, open] = useState<{ groups: PayeeGroup[]; saved: SavedReview[] }>();
   const [notice, setNotice] = useState("");
-  const [job, setJob] = useState<AiJob | null>(null);
-  const [preparing, setPreparing] = useState(false);
-  const [waiting, setWaiting] = useState(false);
-  const [launchedClient, setLaunchedClient] = useState("Claude");
-  const [batchDone, setBatchDone] = useState<{ saved: number; remaining: number } | null>(null);
-  const [liveSaved, setLiveSaved] = useState(0);
-
-  const groups = useMemo(() => categoryGroups(ledger, rows), [ledger, rows]);
+  const [local] = useState(createCategorySession);
+  const session = existing ?? local;
+  const { job, fingerprint, preparing, failed, waitingFor, batchDone, launchedIds } = useSyncExternalStore(
+    session.subscribe,
+    session.read,
+  );
+  const groups = useMemo(() => imported ?? categoryGroups(ledger, rows), [imported, ledger, rows]);
   const editable = useMemo(() => groups.filter((g) => g.previous.length <= 1), [groups]);
   const conflicts = useMemo(() => groups.filter((g) => g.previous.length > 1), [groups]);
   const mixed = conflicts.reduce((n, group) => n + group.rows.length, 0);
   const count = groups.reduce((n, group) => n + group.rows.length, 0);
+  const queued = !!step && step > 1;
+  const manualOnly = !editable.length && !waitingFor;
 
   const returnPath = "/#" + (location.pathname || "/activity") + (location.search || "");
   const queueFingerprint = useMemo(() => {
@@ -176,27 +196,20 @@ export function CategoryReview({ rows, filter }: { rows: Entry[]; filter?: Filte
     return `${editable.length}:${rowTotal}:${head}:${tail}`;
   }, [editable]);
 
-  const createdFingerprintRef = useRef("");
-  const lastProcessedRef = useRef(0);
   const pollingRef = useRef(false);
-  const jobRef = useRef<AiJob | null>(job);
-  const bookRef = useRef(book);
-  const ledgerRef = useRef(ledger);
-  const editableRef = useRef(editable);
+  const inputs = useRef({ book, ledger, editable });
   useEffect(() => {
-    jobRef.current = job;
-  }, [job]);
-  useEffect(() => {
-    bookRef.current = book;
-    ledgerRef.current = ledger;
-    editableRef.current = editable;
+    inputs.current = { book, ledger, editable };
   }, [book, ledger, editable]);
 
+  // The household may receive suggestions from another review while this tab is away.
+  const batchTime = batchDone?.suggestedAt ?? job?.result?.lastSuggestedAt;
   const latestSuggested = useMemo(() => {
     let latest = 0;
     const ids: string[] = [];
     for (const c of book.changes) {
       if (c.type !== "label" || !c.suggested || !c.suggestedAt) continue;
+      if (typeof batchTime === "number" ? c.suggestedAt !== batchTime : !launchedIds?.has(c.id)) continue;
       if (c.suggestedAt > latest) {
         latest = c.suggestedAt;
         ids.length = 0;
@@ -204,328 +217,225 @@ export function CategoryReview({ rows, filter }: { rows: Entry[]; filter?: Filte
       if (c.suggestedAt === latest) ids.push(c.id);
     }
     return ids.length ? { suggestedAt: latest, ids } : null;
-  }, [book.changes]);
+  }, [book.changes, batchTime, launchedIds]);
 
-  const prepareJob = useCallback(
-    async (fingerprint: string) => {
-      const currentEditable = editableRef.current;
-      if (!currentEditable.length) return;
-      createdFingerprintRef.current = fingerprint;
-      setPreparing(true);
-      try {
-        const created = await createAiJob({
-          kind: "categories",
-          payload: buildCategoriesJobPayload(bookRef.current, ledgerRef.current, currentEditable),
-          returnPath,
-        });
-        lastProcessedRef.current = created.processedItems;
-        setJob(created);
-      } catch {
-        // Non-blocking: Allow manual/OpenRouter review and fallback ledger queue in MCP.
-        if (createdFingerprintRef.current === fingerprint) createdFingerprintRef.current = "";
-      } finally {
-        setPreparing(false);
-      }
-    },
-    [returnPath],
-  );
+  const prepareJob = useCallback(async () => {
+    const { book, ledger, editable } = inputs.current;
+    if (!editable.length) return;
+    session.update({ fingerprint: queueFingerprint, job: null, preparing: true, failed: false });
+    try {
+      const created = await createAiJob({
+        kind: "categories",
+        payload: buildCategoriesJobPayload(book, ledger, editable),
+        returnPath,
+      });
+      if (session.read().fingerprint === queueFingerprint) session.update({ job: created, preparing: false });
+    } catch {
+      if (session.read().fingerprint === queueFingerprint) session.update({ failed: true, preparing: false });
+    }
+  }, [session, returnPath, queueFingerprint]);
 
-  // Eagerly prepare a categories job for the current uncategorized payee slice so
-  // clicking "Open in Claude" is a synchronous link click (popup-blocker friendly).
   useEffect(() => {
-    if (!editable.length || waiting) return;
-    if (createdFingerprintRef.current === queueFingerprint && jobRef.current) return;
-    const timer = window.setTimeout(() => {
-      void prepareJob(queueFingerprint);
-    }, 250);
+    if (!editable.length || waitingFor || fingerprint === queueFingerprint) return;
+    const timer = window.setTimeout(() => void prepareJob(), 250);
     return () => window.clearTimeout(timer);
-  }, [editable.length, waiting, queueFingerprint, prepareJob]);
+  }, [editable.length, waitingFor, fingerprint, queueFingerprint, prepareJob]);
 
   const pollJob = useCallback(async () => {
-    const activeJob = jobRef.current;
-    if (!activeJob || activeJob.status === "completed" || pollingRef.current) return;
+    const active = session.read().job;
+    if (!active || active.status === "completed" || pollingRef.current) return;
     pollingRef.current = true;
     try {
-      const updated = await getAiJob(activeJob.id);
-      if (jobRef.current?.id !== activeJob.id) return;
-      setJob(updated);
-      const advanced = updated.processedItems > lastProcessedRef.current;
-      if (advanced) {
-        lastProcessedRef.current = updated.processedItems;
-        setLiveSaved(updated.processedItems);
-        await refresh();
-      }
-      if (updated.status === "completed") {
-        setWaiting(false);
-        setBatchDone({ saved: updated.processedItems, remaining: 0 });
-        createdFingerprintRef.current = "";
-        if (!advanced) await refresh();
-      } else if (updated.processedItems >= AI_CATEGORY_SESSION_CAP && updated.remainingItems > 0) {
-        setWaiting(false);
-        setBatchDone({ saved: updated.processedItems, remaining: updated.remainingItems });
-        // Force a fresh job for the next 40-payee clean-context chat once refresh updates editable.
-        createdFingerprintRef.current = "";
-        setJob(null);
+      const updated = await getAiJob(active.id);
+      if (session.read().job !== active) return;
+      const done =
+        updated.status === "completed" ||
+        (updated.processedItems >= AI_CATEGORY_SESSION_CAP && updated.remainingItems > 0);
+      if (done || updated.processedItems > active.processedItems) await refresh();
+      if (session.read().job !== active) return;
+      if (done) {
+        session.update({
+          job: null,
+          waitingFor: undefined,
+          fingerprint: "",
+          batchDone: {
+            saved: updated.processedItems,
+            remaining: updated.remainingItems,
+            suggestedAt:
+              typeof updated.result?.lastSuggestedAt === "number"
+                ? updated.result.lastSuggestedAt
+                : undefined,
+          },
+        });
+      } else {
+        session.update({ job: updated });
       }
     } catch {
-      // Ignore transient polling failures and keep polling.
+      // A transient interruption is retried at the next poll or focus.
     } finally {
       pollingRef.current = false;
     }
-  }, [refresh]);
-
-  const hasActiveJob = Boolean(job && job.status !== "completed");
+  }, [refresh, session]);
 
   useEffect(() => {
-    if (!hasActiveJob) return;
+    if (!job?.id) return;
     function onReturn() {
       if (!document.hidden) void pollJob();
     }
+    if (waitingFor) onReturn();
     window.addEventListener("focus", onReturn);
     document.addEventListener("visibilitychange", onReturn);
-    const timer = waiting
-      ? window.setInterval(() => {
-          if (!document.hidden) void pollJob();
-        }, 2000)
-      : undefined;
+    const timer = waitingFor ? window.setInterval(onReturn, 2000) : undefined;
     return () => {
       window.removeEventListener("focus", onReturn);
       document.removeEventListener("visibilitychange", onReturn);
-      if (timer !== undefined) window.clearInterval(timer);
+      window.clearInterval(timer);
     };
-  }, [hasActiveJob, waiting, pollJob]);
+  }, [job?.id, waitingFor, pollJob]);
 
   function openEnrichModal() {
     void opening.run(async () => {
-      const saved =
-        model || firecrawl ? await api<SavedReview[]>("ai/review", { feature: "saved" }) : [];
+      const saved = model || firecrawl ? await api<SavedReview[]>("ai/review", { feature: "saved" }) : [];
       open({ groups: editable, saved });
     });
   }
 
-  function handleLaunched(provider: AiProvider | "copy") {
-    setBatchDone(null);
-    setLiveSaved(job?.processedItems ?? 0);
-    setLaunchedClient(provider === "copy" ? "your AI" : providerLabel(provider));
-    setWaiting(true);
-  }
-
-  function handlePrepareNextBatch() {
-    setBatchDone(null);
-    setWaiting(false);
-    setLiveSaved(0);
-    createdFingerprintRef.current = "";
-    void prepareJob(queueFingerprint);
-  }
-
-  const remainingCount = job ? Math.max(0, job.remainingItems) : editable.length;
-  const sessionTarget = Math.min(AI_CATEGORY_SESSION_CAP, Math.max(1, job?.totalItems ?? editable.length));
-  const sessionProcessed = Math.min(sessionTarget, job?.processedItems ?? liveSaved);
-  const handoffPrompt = useMemo(
-    () =>
-      buildPromptForFlow("categories", {
-        jobId: job?.id,
-        batchLimit: AI_CATEGORY_BATCH_LIMIT,
-        remaining: remainingCount,
-      }),
-    [job?.id, remainingCount],
+  const prepared = queueFingerprint === fingerprint && !preparing ? job : null;
+  const savedCount = batchDone?.saved ?? job?.processedItems ?? 0;
+  const target = Math.min(AI_CATEGORY_SESSION_CAP, job?.totalItems ?? editable.length);
+  const done = (batchDone || (waitingFor && savedCount > 0)) && (
+    <div className="review-confirmation" role="status">
+      <span className="ai-confirm">
+        <Check />
+        {batchDone && !batchDone.remaining ? "Categorization complete · " : ""}
+        {savedCount} {savedCount === 1 ? "payee" : "payees"} saved
+      </span>
+      <Link className="text-link" to={link({ scope: "suggested" })}>
+        Review suggestions
+      </Link>
+      {latestSuggested && (
+        <Button
+          variant="ghost"
+          size="sm"
+          disabled={undoing.busy}
+          onClick={() =>
+            undoing.run(async () => {
+              const { ids, suggestedAt } = latestSuggested;
+              for (let i = 0; i < ids.length; i += categoryBatchSize) {
+                await api("undo-categories", { suggestedAt, ids: ids.slice(i, i + categoryBatchSize) });
+              }
+              await refresh();
+              session.update({
+                batchDone: undefined,
+                launchedIds: undefined,
+                waitingFor: undefined,
+                job: null,
+                fingerprint: "",
+              });
+            })
+          }
+        >
+          <Undo2 />
+          {undoing.busy ? "Undoing…" : "Undo latest batch"}
+        </Button>
+      )}
+    </div>
   );
 
   return (
     <>
-      {!!groups.length && (
-        <div className="review-line stack">
-          <div className="split">
-            <div className="min-w-0 flex-1">
-              <div className="with-icon">
-                <Sparkles className="size-4 text-[var(--link)]" />
-                <strong>
-                  {count === 1 ? "1 expense to review" : count.toLocaleString("en") + " expenses to review"} ·{" "}
-                  {groups.length === 1 ? "1 payee" : groups.length.toLocaleString("en") + " payees"}
-                </strong>
-              </div>
-              {editable.length > AI_CATEGORY_SESSION_CAP ? (
-                <small className="mt-0.5 block">
-                  {editable.length.toLocaleString("en")} uncategorized payees · batches of{" "}
-                  {AI_CATEGORY_SESSION_CAP} per fresh chat so context stays sharp
-                </small>
-              ) : (
-                editable.length > 0 && (
-                  <small className="mt-0.5 block">
-                    {editable.length === 1
-                      ? "1 uncategorized payee ready for AI categorization"
-                      : `${editable.length} uncategorized payees · batches of ${AI_CATEGORY_BATCH_LIMIT} with live sync & undo`}
-                  </small>
-                )
+      {groups.length || waitingFor ? (
+        <section className="review-step" data-queued={queued}>
+          {step && <span className="step-label">Step {step}</span>}
+          <div className="stack">
+            <div>
+              <h2>
+                {count === 1 ? "1 expense to review" : count.toLocaleString("en") + " expenses to review"} ·{" "}
+                {groups.length === 1 ? "1 payee" : groups.length.toLocaleString("en") + " payees"}
+              </h2>
+              {!!editable.length && (
+                <p>
+                  {editable.length > AI_CATEGORY_BATCH_LIMIT
+                    ? `Review up to ${AI_CATEGORY_BATCH_LIMIT} payees per batch, two batches per chat.`
+                    : "Group expenses by payee. You can undo the latest batch."}
+                </p>
               )}
             </div>
-            {!!editable.length && (
-              <Button variant="outline" size="sm" disabled={opening.busy} onClick={openEnrichModal}>
-                {opening.busy ? (
-                  <Busy>Loading…</Busy>
-                ) : (
-                  <>
-                    <Wand2 /> Enrich categories
-                  </>
+            {done}
+            {!manualOnly && (
+              <div className="review-actions">
+                <AiHandoffBar
+                  flow="categories"
+                  emphasis={queued ? "secondary" : "primary"}
+                  primaryLabel={batchDone?.remaining ? "Continue next batch" : undefined}
+                  prompt={buildPromptForFlow("categories", {
+                    jobId: prepared?.id,
+                    batchLimit: AI_CATEGORY_BATCH_LIMIT,
+                  })}
+                  jobId={prepared?.id}
+                  waitingFor={waitingFor}
+                  onCheck={() => void pollJob()}
+                  onCancel={() => session.update({ waitingFor: undefined })}
+                  failed={failed}
+                  onRetry={() => void prepareJob()}
+                  onLaunched={(provider) =>
+                    session.update({
+                      batchDone: undefined,
+                      waitingFor: providerLabel(provider),
+                      launchedIds: new Set(editable.flatMap((group) => group.rows.map((row) => row.id))),
+                    })
+                  }
+                  hasOpenRouter={!!model}
+                  onRunOpenRouter={model ? openEnrichModal : undefined}
+                  openRouterLabel="Review with OpenRouter"
+                  showInlineRun={false}
+                  openRouterBusy={opening.busy}
+                />
+                {!waitingFor && (
+                  <Button variant="ghost" size="sm" disabled={opening.busy} onClick={openEnrichModal}>
+                    {opening.busy ? (
+                      <Busy>Loading…</Busy>
+                    ) : model || firecrawl ? (
+                      "Enrich categories"
+                    ) : (
+                      "Review manually"
+                    )}
+                  </Button>
                 )}
-              </Button>
-            )}
-          </div>
-          {!!editable.length && waiting && (
-            <div className="stack rounded-lg border bg-background p-3" role="status">
-              <div className="split">
-                <Busy>
-                  Waiting for {launchedClient}… {sessionProcessed} of {sessionTarget} payees saved in this
-                  chat ({Math.max(0, editable.length)} remaining)
-                </Busy>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <Button variant="outline" size="sm" type="button" onClick={() => void pollJob()}>
-                    <RefreshCw /> Check now
-                  </Button>
-                  <Button variant="ghost" size="sm" type="button" onClick={() => setWaiting(false)}>
-                    Cancel
-                  </Button>
-                </div>
               </div>
-              <progress aria-label="AI categorization progress" max={sessionTarget} value={sessionProcessed} />
-              {liveSaved > 0 && latestSuggested && (
-                <div className="split">
-                  <small>
-                    {liveSaved} {liveSaved === 1 ? "payee" : "payees"} synced live to your ledger.
-                  </small>
-                  <div className="flex flex-wrap items-center gap-3">
-                    <Link className="text-link text-xs" to={link({ scope: "suggested" })}>
-                      Review suggestions
-                    </Link>
-                    <button
-                      type="button"
-                      className="text-link with-icon text-xs"
-                      disabled={undoing.busy}
-                      onClick={() =>
-                        undoing.run(async () => {
-                          await act("undo-categories", latestSuggested);
-                          setLiveSaved(0);
-                        })
-                      }
-                    >
-                      <Undo2 className="size-3.5" />
-                      {undoing.busy ? "Undoing…" : "Undo latest batch"}
-                    </button>
+            )}
+            {waitingFor && target > 0 && (
+              <progress
+                aria-label="AI categorization progress"
+                max={target}
+                value={Math.min(target, savedCount)}
+              />
+            )}
+            {!!mixed && (
+              <details className="basis-full">
+                <summary
+                  data-slot={manualOnly ? "button" : undefined}
+                  className={
+                    manualOnly ? buttonVariants({ variant: queued ? "outline" : "default" }) : undefined
+                  }
+                >
+                  {mixed === 1 ? "1 expense has" : mixed + " expenses have"} mixed past categories
+                  {manualOnly && <ChevronDown aria-hidden />}
+                </summary>
+                {conflicts.map(({ name, rows, previous }) => (
+                  <div key={name} className="mt-2">
+                    <Link className="text-link" to={link({ ...filter, category: "Uncategorised", q: name })}>
+                      {name} ({rows.length})
+                    </Link>{" "}
+                    <span className="muted">{previous.join(" · ")}</span>
                   </div>
-                </div>
-              )}
-            </div>
-          )}
-          {batchDone && batchDone.remaining > 0 && !!editable.length && (
-            <div
-              className="stack rounded-lg border border-[var(--positive)]/35 bg-[var(--positive)]/10 p-3"
-              role="status"
-            >
-              <div className="split">
-                <span className="with-icon text-[var(--positive)]">
-                  <Check className="size-4" />
-                  <strong>
-                    Batch complete ({batchDone.saved} saved, {editable.length.toLocaleString("en")}{" "}
-                    remaining) — Open next fresh batch
-                  </strong>
-                </span>
-                <div className="flex flex-wrap items-center gap-2">
-                  {latestSuggested && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      type="button"
-                      disabled={undoing.busy}
-                      onClick={() =>
-                        undoing.run(async () => {
-                          await act("undo-categories", latestSuggested);
-                          setBatchDone(null);
-                        })
-                      }
-                    >
-                      <Undo2 />
-                      {undoing.busy ? "Undoing…" : "Undo batch"}
-                    </Button>
-                  )}
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    type="button"
-                    disabled={preparing}
-                    onClick={handlePrepareNextBatch}
-                  >
-                    <RefreshCw />
-                    {preparing ? "Preparing…" : "Refresh batch"}
-                  </Button>
-                </div>
-              </div>
-              <small>
-                Start a fresh chat below for the next {Math.min(AI_CATEGORY_SESSION_CAP, editable.length)}{" "}
-                payees so AI context stays sharp.
-              </small>
-            </div>
-          )}
-          {!!editable.length && (
-            <AiHandoffBar
-              flow="categories"
-              prompt={handoffPrompt}
-              jobId={job?.id}
-              onLaunched={handleLaunched}
-              hasOpenRouter={Boolean(model)}
-              onRunOpenRouter={model ? openEnrichModal : undefined}
-              openRouterLabel={model ? "Review with OpenRouter" : undefined}
-              openRouterBusy={opening.busy}
-            />
-          )}
-          {!!mixed && (
-            <details className="basis-full">
-              <summary>{mixed === 1 ? "1 expense has" : mixed + " expenses have"} mixed past categories</summary>
-              {conflicts.map(({ name, rows, previous }) => (
-                <div key={name} className="mt-2">
-                  <Link className="text-link" to={link({ ...filter, category: "Uncategorised", q: name })}>
-                    {name} ({rows.length})
-                  </Link>{" "}
-                  <span className="muted">{previous.join(" · ")}</span>
-                </div>
-              ))}
-            </details>
-          )}
-        </div>
-      )}
-      {batchDone && batchDone.remaining === 0 && (
-        <div
-          className="review-line split border border-[var(--positive)]/35 bg-[var(--positive)]/10"
-          role="status"
-        >
-          <span className="with-icon text-[var(--positive)]">
-            <Check className="size-4" />
-            <strong>
-              Categorization complete ({batchDone.saved} {batchDone.saved === 1 ? "payee" : "payees"} saved)
-            </strong>
-          </span>
-          <div className="flex flex-wrap items-center gap-3">
-            <Link className="text-link text-xs" to={link({ scope: "suggested" })}>
-              Review suggestions
-            </Link>
-            {latestSuggested && (
-              <Button
-                variant="outline"
-                size="sm"
-                type="button"
-                disabled={undoing.busy}
-                onClick={() =>
-                  undoing.run(async () => {
-                    await act("undo-categories", latestSuggested);
-                    setBatchDone(null);
-                  })
-                }
-              >
-                <Undo2 />
-                {undoing.busy ? "Undoing…" : "Undo latest batch"}
-              </Button>
+                ))}
+              </details>
             )}
           </div>
-        </div>
+        </section>
+      ) : (
+        done
       )}
       {opening.error}
       {undoing.error}
@@ -742,7 +652,11 @@ function ReviewPayees({
   };
   const displayed = groups.toSorted((a, b) => rank(a) - rank(b));
   return (
-    <Modal title="Enrich categories" close={() => !saving && close()} wide>
+    <Modal
+      title={model || firecrawl ? "Enrich categories" : "Review categories"}
+      close={() => !saving && close()}
+      wide
+    >
       {checking ? (
         <div className="review-line stack">
           <div className="split">
@@ -760,7 +674,12 @@ function ReviewPayees({
           <div className="review-line stack">
             <div className="flex flex-wrap items-center gap-2 max-[400px]:[&_svg]:hidden max-[360px]:[&_button]:px-2">
               {model && !!remaining.length && (
-                <Button size="sm" disabled={saving} onClick={() => action.run(() => suggest(remaining))}>
+                <Button
+                  variant={selected.length ? "outline" : "default"}
+                  size="sm"
+                  disabled={saving}
+                  onClick={() => action.run(() => suggest(remaining))}
+                >
                   <Wand2 /> Auto-categorize
                 </Button>
               )}
@@ -906,7 +825,11 @@ function ReviewPayees({
         <Button variant="outline" disabled={saving} onClick={() => close()}>
           Cancel
         </Button>
-        <Button disabled={!selected.length || action.busy} onClick={() => action.run(apply)}>
+        <Button
+          variant={selected.length || !model || !remaining.length ? "default" : "outline"}
+          disabled={!selected.length || action.busy}
+          onClick={() => action.run(apply)}
+        >
           {saving ? <Busy>Saving…</Busy> : selected.length ? "Apply " + selected.length : "Apply"}
         </Button>
       </div>
