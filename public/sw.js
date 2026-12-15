@@ -1,5 +1,5 @@
 // The only saved resources are the generic offline page and its icon.
-const cacheName = "banker-offline-v5";
+const cacheName = "banker-offline-v6";
 const bypassPrefixes = ["/api/", "/authorize", "/oauth/", "/mcp", "/.well-known/", "/START.md"];
 
 function isBypassed(pathname) {

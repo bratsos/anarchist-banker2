@@ -34,10 +34,10 @@ export function setAppearance(value: string) {
 export function useAppearance() {
   const appearance = useSyncExternalStore(
     subscribe,
-    () => document.documentElement.dataset.appearance ?? "dark",
+    () => document.documentElement.dataset.appearance ?? "light",
   );
   const light = useSyncExternalStore(subscribe, () => matchMedia("(prefers-color-scheme: light)").matches);
-  return { appearance, day: appearance === "light" || (appearance === "light dark" && light) };
+  return { appearance, day: appearance !== "dark" && (appearance !== "light dark" || light) };
 }
 
 export function SearchLink() {

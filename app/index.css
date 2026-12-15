@@ -4,7 +4,7 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
   --digits: "Onest Variable", "Inter Variable", system-ui, sans-serif;
   font-family: "Inter Variable", system-ui, sans-serif;
   font-synthesis: none;
@@ -48,6 +48,7 @@
   --income: light-dark(#c4cbdb, #525969);
 }
 :root[data-appearance="light"] { color-scheme: light; }
+:root[data-appearance="light dark"] { color-scheme: light dark; }
 :root[data-appearance="dark"] { color-scheme: dark; }
 @theme inline {
   --radius-sm: calc(var(--radius) - 4px);

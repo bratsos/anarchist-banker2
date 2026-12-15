@@ -1178,9 +1178,9 @@ export default function Settings() {
                   <label className="with-icon">
                     Appearance
                     <select value={appearance} onChange={(e) => setAppearance(e.target.value)}>
-                      <option value="light dark">System</option>
                       <option value="light">Light</option>
                       <option value="dark">Dark</option>
+                      <option value="light dark">System</option>
                     </select>
                   </label>
                 </div>

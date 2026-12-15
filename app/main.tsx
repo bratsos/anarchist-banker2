@@ -21,11 +21,11 @@ import "./index.css";
 capturePendingNext();
 
 const scheme = localStorage.getItem("appearance");
-document.documentElement.dataset.appearance = scheme === "light" || scheme === "light dark" ? scheme : "dark";
+document.documentElement.dataset.appearance = scheme === "dark" || scheme === "light dark" ? scheme : "light";
 const systemLight = matchMedia("(prefers-color-scheme: light)");
 function themeColor() {
   const value = document.documentElement.dataset.appearance;
-  const light = value === "light" || (value === "light dark" && systemLight.matches);
+  const light = value !== "dark" && (value !== "light dark" || systemLight.matches);
   document.querySelector('meta[name="theme-color"]')?.setAttribute("content", light ? "#ffffff" : "#121214");
 }
 themeColor();
