@@ -55,9 +55,15 @@ import type { AiJobKind, AiJobRecord, CategoryEntryRef } from "./ai-jobs.ts";
 import type { Env, Role } from "./env.ts";
 import {
   HANDOFF_WIDGET_URI,
+  LAYOUT_PREVIEW_WIDGET_URI,
   MCP_APP_MIME_TYPE,
+  RECURRING_WIDGET_URI,
+  REVIEW_CATEGORIES_WIDGET_URI,
   VIEW_WIDGET_URI,
   renderHandoffWidgetHtml,
+  renderLayoutPreviewWidgetHtml,
+  renderRecurringWidgetHtml,
+  renderReviewCategoriesWidgetHtml,
   renderViewWidgetHtml,
 } from "./mcp-ui.ts";
 import { currentQuotes } from "./rates.ts";
@@ -123,10 +129,35 @@ const VIEW_META = {
   "ui/resourceUri": VIEW_WIDGET_URI,
 } as const;
 
-const HANDOFF_META = {
-  ui: { resourceUri: HANDOFF_WIDGET_URI, visibility: ["model", "app"] },
-  "ui/resourceUri": HANDOFF_WIDGET_URI,
+const REVIEW_CATEGORIES_META = {
+  ui: { resourceUri: REVIEW_CATEGORIES_WIDGET_URI, visibility: ["model", "app"] },
+  "ui/resourceUri": REVIEW_CATEGORIES_WIDGET_URI,
 } as const;
+
+const LAYOUT_PREVIEW_META = {
+  ui: { resourceUri: LAYOUT_PREVIEW_WIDGET_URI, visibility: ["model", "app"] },
+  "ui/resourceUri": LAYOUT_PREVIEW_WIDGET_URI,
+} as const;
+
+const RECURRING_META = {
+  ui: { resourceUri: RECURRING_WIDGET_URI, visibility: ["model", "app"] },
+  "ui/resourceUri": RECURRING_WIDGET_URI,
+} as const;
+
+const APP_VISIBLE_META = {
+  ui: { visibility: ["model", "app"] },
+} as const;
+
+const AVAILABLE_LAYOUT_ROLES = [
+  "skip",
+  "date",
+  "description",
+  "amount",
+  "debit",
+  "credit",
+  "currency",
+  "balance",
+] as const;
 
 const VALID_TABLES = [
   "sources",
@@ -461,7 +492,7 @@ const MCP_TOOLS: readonly McpToolDefinition[] = [
       idempotentHint: true,
       openWorldHint: false,
     },
-    _meta: HANDOFF_META,
+    _meta: REVIEW_CATEGORIES_META,
   },
   {
     name: "save_layout",
@@ -518,7 +549,7 @@ const MCP_TOOLS: readonly McpToolDefinition[] = [
       idempotentHint: true,
       openWorldHint: false,
     },
-    _meta: HANDOFF_META,
+    _meta: LAYOUT_PREVIEW_META,
   },
   {
     name: "save_recurring",
@@ -580,7 +611,39 @@ const MCP_TOOLS: readonly McpToolDefinition[] = [
       idempotentHint: true,
       openWorldHint: false,
     },
-    _meta: HANDOFF_META,
+    _meta: RECURRING_META,
+  },
+  {
+    name: "undo_categories",
+    description:
+      "Safely revert the latest (or specified suggested_at) MCP-applied category batch in Anarchist Banker, returning only those AI-suggested labels back to Uncategorised without touching manual user rules or confirmed edits.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        suggested_at: {
+          type: "integer",
+          minimum: 1,
+          description: "Optional suggested_at timestamp returned by apply_categories. Omit to undo the latest AI-applied batch.",
+        },
+        job_id: {
+          type: "string",
+          description: "Optional ai_job ID associated with the category batch.",
+        },
+        reason: {
+          type: "string",
+          minLength: 3,
+          description: "Optional concise reason recorded in Banker's activity log.",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    _meta: APP_VISIBLE_META,
   },
 ] as const;
 
@@ -1598,13 +1661,31 @@ async function handleApplyCategories(
 
   const jobRecord = job && job.kind === "categories" ? job : null;
 
+  type CategoryBucket = {
+    payee: string;
+    entries?: CategoryEntryRef[];
+    count?: number;
+    totalChf?: string;
+    isInlineEdit?: boolean;
+    existingSuggestedAt?: number;
+  };
+
   // Map job items (if present) by normalized payee key to check for fast-path entry IDs.
-  const jobItemsByKey = new Map<
-    string,
-    { payee: string; entries?: CategoryEntryRef[] }
-  >();
+  const jobItemsByKey = new Map<string, CategoryBucket>();
   const jobAllowedCategories: string[] = [];
+  const completedPayeeKeys = new Set<string>();
+  const priorResultObj = jobRecord ? asObject(jobRecord.result) : {};
+  const priorLastSuggestedAt =
+    typeof priorResultObj.lastSuggestedAt === "number" && Number.isFinite(priorResultObj.lastSuggestedAt)
+      ? Math.trunc(priorResultObj.lastSuggestedAt)
+      : undefined;
+
   if (jobRecord) {
+    if (Array.isArray(jobRecord.payload.completedPayees)) {
+      for (const p of jobRecord.payload.completedPayees) {
+        if (typeof p === "string" && p.trim()) completedPayeeKeys.add(normalizePayeeKey(p));
+      }
+    }
     if (Array.isArray(jobRecord.payload.categories)) {
       for (const c of jobRecord.payload.categories) {
         if (typeof c === "string" && c.trim()) jobAllowedCategories.push(c.trim());
@@ -1632,9 +1713,21 @@ async function handleApplyCategories(
             );
           }
         }
+        const totalChf =
+          typeof rec.totalChf === "string" && rec.totalChf.trim()
+            ? rec.totalChf.trim()
+            : typeof rec.totalAmount === "string" && rec.totalAmount.trim()
+              ? rec.totalAmount.trim()
+              : undefined;
+        const count =
+          typeof rec.count === "number" && Number.isFinite(rec.count) && rec.count > 0
+            ? Math.floor(rec.count)
+            : entries.length || undefined;
         jobItemsByKey.set(normalizePayeeKey(name), {
           payee: name,
           entries: entries.length ? entries : undefined,
+          count,
+          totalChf,
         });
       }
     }
@@ -1649,7 +1742,11 @@ async function handleApplyCategories(
 
   let categoryChanges: Change[];
   let allowedCategories: string[];
-  let ledgerByPayee: Map<string, { payee: string; entries: CategoryEntryRef[] }> | null = null;
+  let ledgerByPayee: Map<string, CategoryBucket & { totalChfCents: number; entries: CategoryEntryRef[] }> | null = null;
+  let ledgerSuggestedByPayee: Map<
+    string,
+    CategoryBucket & { totalChfCents: number; entries: CategoryEntryRef[] }
+  > | null = null;
   let bookForFallback: Book | null = null;
 
   if (canUseFastPath) {
@@ -1667,30 +1764,72 @@ async function handleApplyCategories(
     const ledger = makeLedger(bookForFallback);
     categoryChanges = bookForFallback.changes;
     allowedCategories = [...new Set([...categoryChoices(ledger), ...jobAllowedCategories])];
+
+    const suggestedAtByEntryId = new Map<string, number>();
+    for (const c of bookForFallback.changes) {
+      if (c.type === "label" && c.suggested && typeof c.suggestedAt === "number") {
+        suggestedAtByEntryId.set(c.id, c.suggestedAt);
+      }
+    }
+
     ledgerByPayee = new Map();
+    ledgerSuggestedByPayee = new Map();
     for (const row of ledger.rows) {
-      if (!canClassify(row) || (ledger.start && row.date < ledger.start)) continue;
+      if (ledger.start && row.date < ledger.start) continue;
       const payee = entryPayee(row);
       if (!payee) continue;
       const key = normalizePayeeKey(payee);
-      const bucket = ledgerByPayee.get(key) ?? { payee, entries: [] };
-      bucket.entries.push(
-        row.cashSource ? { id: row.id, cashSource: row.cashSource } : { id: row.id },
-      );
-      ledgerByPayee.set(key, bucket);
+      const ref: CategoryEntryRef = row.cashSource
+        ? { id: row.id, cashSource: row.cashSource }
+        : { id: row.id };
+      const rowChf = Math.abs(row.chf ?? row.cents);
+
+      if (canClassify(row)) {
+        const bucket = ledgerByPayee.get(key) ?? {
+          payee,
+          entries: [],
+          totalChfCents: 0,
+        };
+        bucket.entries.push(ref);
+        bucket.totalChfCents += rowChf;
+        bucket.count = bucket.entries.length;
+        bucket.totalChf = money(bucket.totalChfCents, "CHF");
+        ledgerByPayee.set(key, bucket);
+      } else if (
+        row.flow === "expense" &&
+        row.suggested &&
+        !row.pair &&
+        !row.movement &&
+        !row.reviewed &&
+        !row.ignored
+      ) {
+        const bucket = ledgerSuggestedByPayee.get(key) ?? {
+          payee,
+          entries: [],
+          totalChfCents: 0,
+          isInlineEdit: true,
+        };
+        bucket.entries.push(ref);
+        bucket.totalChfCents += rowChf;
+        bucket.count = bucket.entries.length;
+        bucket.totalChf = money(bucket.totalChfCents, "CHF");
+        const existingTs = suggestedAtByEntryId.get(row.id);
+        if (existingTs && (!bucket.existingSuggestedAt || existingTs > bucket.existingSuggestedAt)) {
+          bucket.existingSuggestedAt = existingTs;
+        }
+        ledgerSuggestedByPayee.set(key, bucket);
+      }
     }
   }
 
-  const suggestedAt = Date.now();
-  const labelsToInsert: Change[] = [];
-  const applied: {
-    payee: string;
-    category: string;
-    confidence: "high" | "medium" | "low";
-    web_search_used: boolean;
-    entry_count: number;
-    note?: string;
-  }[] = [];
+  // First resolve all matched buckets so we can determine whether this is a pure inline edit
+  // of existing AI-suggested labels (preserving the batch's suggestedAt for 1-click Undo).
+  const matchedEntries: Array<{
+    item: (typeof items)[number];
+    resolvedName: string;
+    sourceBucket: CategoryBucket & { entries: CategoryEntryRef[] };
+    isInlineEdit: boolean;
+  }> = [];
   const rejected: { payee: string; error: string }[] = [];
 
   for (const item of items) {
@@ -1704,9 +1843,20 @@ async function handleApplyCategories(
     }
 
     const payeeKey = normalizePayeeKey(item.payee);
-    const sourceBucket = canUseFastPath
-      ? jobItemsByKey.get(payeeKey)
-      : ledgerByPayee?.get(payeeKey);
+    let sourceBucket: CategoryBucket | undefined;
+    let isInlineEdit = false;
+    if (canUseFastPath) {
+      sourceBucket = jobItemsByKey.get(payeeKey);
+    } else {
+      sourceBucket = ledgerByPayee?.get(payeeKey);
+      if (!sourceBucket?.entries?.length) {
+        const suggestedBucket = ledgerSuggestedByPayee?.get(payeeKey);
+        if (suggestedBucket?.entries?.length) {
+          sourceBucket = suggestedBucket;
+          isInlineEdit = true;
+        }
+      }
+    }
 
     if (!sourceBucket?.entries?.length) {
       rejected.push({
@@ -1716,6 +1866,38 @@ async function handleApplyCategories(
       continue;
     }
 
+    matchedEntries.push({
+      item,
+      resolvedName,
+      sourceBucket: sourceBucket as CategoryBucket & { entries: CategoryEntryRef[] },
+      isInlineEdit,
+    });
+  }
+
+  if (matchedEntries.length === 0) {
+    return errorResult("No categories could be applied.", { rejected });
+  }
+
+  const isPureInlineEdit = matchedEntries.every((m) => m.isInlineEdit);
+  const reusedSuggestedAt = isPureInlineEdit
+    ? (matchedEntries.find((m) => m.sourceBucket.existingSuggestedAt)?.sourceBucket.existingSuggestedAt ??
+      priorLastSuggestedAt)
+    : undefined;
+  const suggestedAt = reusedSuggestedAt ?? Date.now();
+
+  const labelsToInsert: Change[] = [];
+  const applied: {
+    payee: string;
+    category: string;
+    confidence: "high" | "medium" | "low";
+    web_search_used: boolean;
+    entry_count: number;
+    count: number;
+    total_chf?: string;
+    note?: string;
+  }[] = [];
+
+  for (const { item, resolvedName, sourceBucket } of matchedEntries) {
     const canonicalCategoryId = categoryRule(categoryChanges, resolvedName)?.id ?? resolvedName;
     const confidence = normalizeConfidence(item.confidence);
     const note = item.note?.trim() ? item.note.trim().slice(0, 380) : undefined;
@@ -1735,31 +1917,33 @@ async function handleApplyCategories(
       );
     }
 
+    const entryCount = sourceBucket.entries.length;
     applied.push({
       payee: sourceBucket.payee,
       category: resolvedName,
       confidence,
       web_search_used: Boolean(item.web_search_used),
-      entry_count: sourceBucket.entries.length,
+      entry_count: entryCount,
+      count: sourceBucket.count ?? entryCount,
+      ...(sourceBucket.totalChf ? { total_chf: sourceBucket.totalChf } : {}),
       ...(note ? { note } : {}),
     });
   }
 
-  if (applied.length === 0) {
-    return errorResult("No categories could be applied.", { rejected });
-  }
-
-  // Write real Banker label decisions matching worker/store.ts INSERT OR IGNORE + Undo semantics.
+  // Write real Banker label decisions: insert new labels and allow updating existing AI-suggested
+  // labels (inline edits in MCP App), while NEVER overwriting manual user labels/rules.
   const chunkSize = Math.min(500, categoryBatchSize);
   const statements: D1PreparedStatement[] = [];
   for (let i = 0; i < labelsToInsert.length; i += chunkSize) {
     const chunk = labelsToInsert.slice(i, i + chunkSize);
     statements.push(
       ctx.env.DB.prepare(
-        `INSERT OR IGNORE INTO decision
+        `INSERT INTO decision (type, id, body)
          SELECT 'label', json_extract(value,'$.id'), value FROM json_each(?)
          WHERE json_extract(value,'$.cashSource') IS NULL
-            OR EXISTS (SELECT 1 FROM statement WHERE id=json_extract(value,'$.cashSource'))`,
+            OR EXISTS (SELECT 1 FROM statement WHERE id=json_extract(value,'$.cashSource'))
+         ON CONFLICT(type, id) DO UPDATE SET body = excluded.body
+         WHERE json_extract(decision.body, '$.suggested') = 1`,
       ).bind(JSON.stringify(chunk)),
     );
   }
@@ -1768,19 +1952,38 @@ async function handleApplyCategories(
 
   let updatedJob: AiJobRecord | null = null;
   if (jobRecord) {
-    const priorResult = asObject(jobRecord.result);
-    const priorApplied: unknown[] = Array.isArray(priorResult.applied)
-      ? (priorResult.applied as unknown[])
+    const priorAppliedRaw: unknown[] = Array.isArray(priorResultObj.applied)
+      ? (priorResultObj.applied as unknown[])
       : [];
+    const mergedByKey = new Map<string, unknown>();
+    const order: string[] = [];
+    for (const raw of priorAppliedRaw) {
+      const rec = asObject(raw);
+      const p = typeof rec.payee === "string" ? rec.payee.trim() : "";
+      if (!p) continue;
+      const k = normalizePayeeKey(p);
+      if (!mergedByKey.has(k)) order.push(k);
+      mergedByKey.set(k, raw);
+    }
+    let newlyCompletedCount = 0;
+    for (const a of applied) {
+      const k = normalizePayeeKey(a.payee);
+      if (!completedPayeeKeys.has(k)) newlyCompletedCount++;
+      if (!mergedByKey.has(k)) order.push(k);
+      mergedByKey.set(k, a);
+    }
+    const mergedApplied = order.map((k) => mergedByKey.get(k)).slice(-200);
+    const prevTotalUpdated = Number(priorResultObj.totalEntriesUpdated) || 0;
+
     updatedJob = await recordJobProgress(ctx.env, jobRecord.id, ctx.userId, {
-      processedDelta: applied.length,
+      processedDelta: newlyCompletedCount,
       completedPayees: applied.map((a) => a.payee),
       result: {
-        ...priorResult,
+        ...priorResultObj,
         lastSuggestedAt: suggestedAt,
         lastReason: reason,
-        totalEntriesUpdated: (Number(priorResult.totalEntriesUpdated) || 0) + entriesUpdated,
-        applied: [...priorApplied, ...applied].slice(-200),
+        totalEntriesUpdated: isPureInlineEdit ? prevTotalUpdated : prevTotalUpdated + entriesUpdated,
+        applied: mergedApplied,
       },
     });
   }
@@ -1791,17 +1994,37 @@ async function handleApplyCategories(
 
   if (!updatedJob && bookForFallback) {
     const appliedKeys = new Set(applied.map((a) => normalizePayeeKey(a.payee)));
-    remainingItems = Math.max(0, (ledgerByPayee?.size ?? applied.length) - appliedKeys.size);
-    totalItems = ledgerByPayee?.size ?? applied.length;
-    processedItems = applied.length;
+    const uncatCount = ledgerByPayee?.size ?? 0;
+    if (isPureInlineEdit) {
+      remainingItems = uncatCount;
+      totalItems = uncatCount + applied.length;
+      processedItems = applied.length;
+    } else {
+      remainingItems = Math.max(0, uncatCount - appliedKeys.size);
+      totalItems = Math.max(uncatCount, applied.length);
+      processedItems = applied.length;
+    }
   }
 
   const returnPath = updatedJob?.returnPath ?? jobRecord?.returnPath ?? DEFAULT_RETURN_PATHS.categories;
   const returnUrl = makeReturnUrl(ctx.origin, returnPath);
   const webSearchCount = applied.filter((a) => a.web_search_used).length;
   const isComplete = remainingItems === 0;
+  const sortedCategories = [...allowedCategories].sort((a, b) => a.localeCompare(b));
 
-  const summary = `Categorized ${applied.length} payee${applied.length === 1 ? "" : "s"} (${entriesUpdated} entr${entriesUpdated === 1 ? "y" : "ies"}${webSearchCount ? `, ${webSearchCount} web-searched` : ""})${remainingItems > 0 ? ` · ${remainingItems} remaining` : ""}`;
+  const appliedItems = applied.map((a) => ({
+    payee: a.payee,
+    category: a.category,
+    confidence: a.confidence,
+    web_search_used: a.web_search_used,
+    count: a.count,
+    ...(a.total_chf ? { total_chf: a.total_chf } : {}),
+    ...(a.note ? { note: a.note } : {}),
+  }));
+
+  const summary = isPureInlineEdit
+    ? `Updated ${applied.length} payee categor${applied.length === 1 ? "y" : "ies"} (${entriesUpdated} entr${entriesUpdated === 1 ? "y" : "ies"})`
+    : `Categorized ${applied.length} payee${applied.length === 1 ? "" : "s"} (${entriesUpdated} entr${entriesUpdated === 1 ? "y" : "ies"}${webSearchCount ? `, ${webSearchCount} web-searched` : ""})${remainingItems > 0 ? ` · ${remainingItems} remaining` : ""}`;
 
   const message = isComplete
     ? `All done! Categorized ${applied.length} payee${applied.length === 1 ? "" : "s"} (${entriesUpdated} entries). Return to Anarchist Banker to review or undo: ${returnUrl}`
@@ -1831,6 +2054,8 @@ async function handleApplyCategories(
     message,
     summary,
     applied,
+    applied_items: appliedItems,
+    available_categories: sortedCategories,
     rejected,
     entries_updated: entriesUpdated,
     suggested_at: suggestedAt,
@@ -1838,10 +2063,124 @@ async function handleApplyCategories(
     total_items: totalItems,
     remaining_items: remainingItems,
     undo_supported: true,
+    undo_available: true,
     return_url: returnUrl,
     next_step: isComplete
       ? `Tell the user "All done! Return to Anarchist Banker" and provide the clickable return_url.`
       : `If you have processed fewer than ${MAX_SESSION_ITEMS} payees in this chat, you may fetch one more batch of up to ${DEFAULT_BATCH_LIMIT} via review_queue(kind='categories'). Otherwise stop now and tell the user to return to Anarchist Banker (${returnUrl}) to launch the next fresh batch.`,
+  });
+}
+
+const undoCategoriesArgsSchema = z.object({
+  suggested_at: z.number().int().positive().optional(),
+  job_id: z.string().trim().min(1).max(128).optional(),
+  reason: z.string().trim().min(3).max(500).optional(),
+});
+
+async function handleUndoCategories(
+  ctx: ToolContext,
+  rawArgs: Record<string, unknown>,
+): Promise<McpToolResult> {
+  const parsed = undoCategoriesArgsSchema.safeParse(rawArgs);
+  if (!parsed.success) {
+    const msg = parsed.error.issues
+      .map((i) => `${i.path.join(".") || "input"}: ${i.message}`)
+      .join("; ");
+    return errorResult("Invalid undo_categories input: " + msg);
+  }
+
+  const { suggested_at: suggestedAtInput, job_id: jobIdInput, reason: reasonInput } = parsed.data;
+  const effectiveReason = reasonInput ?? "Reverted latest MCP-applied category batch";
+
+  const job: AiJobRecord | null = jobIdInput
+    ? await getJobById(ctx.env, ctx.userId, jobIdInput)
+    : await getLatestActiveJob(ctx.env, ctx.userId, "categories");
+  const jobRecord = job && job.kind === "categories" ? job : null;
+
+  let targetSuggestedAt = suggestedAtInput;
+  if (!targetSuggestedAt && jobRecord) {
+    const resObj = asObject(jobRecord.result);
+    if (typeof resObj.lastSuggestedAt === "number" && Number.isInteger(resObj.lastSuggestedAt) && resObj.lastSuggestedAt > 0) {
+      targetSuggestedAt = resObj.lastSuggestedAt;
+    }
+  }
+  if (!targetSuggestedAt) {
+    const latestRow = await ctx.env.DB.prepare(
+      `SELECT MAX(CAST(json_extract(body, '$.suggestedAt') AS INTEGER)) AS latest
+       FROM decision
+       WHERE type='label'
+         AND json_extract(body, '$.suggested')=1
+         AND json_extract(body, '$.suggestedAt') IS NOT NULL`,
+    ).first<{ latest: number | null }>();
+    if (typeof latestRow?.latest === "number" && latestRow.latest > 0) {
+      targetSuggestedAt = latestRow.latest;
+    }
+  }
+
+  if (!targetSuggestedAt) {
+    return errorResult("No MCP-applied category batch found to undo.");
+  }
+
+  const { results: matchingRows } = await ctx.env.DB.prepare(
+    `SELECT id FROM decision
+     WHERE type='label'
+       AND json_extract(body,'$.suggested')=1
+       AND json_extract(body,'$.suggestedAt')=?`,
+  )
+    .bind(targetSuggestedAt)
+    .all<{ id: string }>();
+
+  const ids = matchingRows.map((r) => r.id).filter((id) => typeof id === "string" && id.length === 64);
+  let removed = 0;
+
+  if (ids.length > 0) {
+    // Reuse the exact same suggestedAt + suggested=1 deletion predicate as /api/undo-categories in worker/store.ts.
+    const chunkSize = Math.min(500, categoryBatchSize);
+    const statements: D1PreparedStatement[] = [];
+    for (let i = 0; i < ids.length; i += chunkSize) {
+      const chunk = ids.slice(i, i + chunkSize);
+      statements.push(
+        ctx.env.DB.prepare(
+          `DELETE FROM decision
+           WHERE type='label'
+             AND id IN (SELECT value FROM json_each(?))
+             AND json_extract(body,'$.suggested')=1
+             AND json_extract(body,'$.suggestedAt')=?`,
+        ).bind(JSON.stringify(chunk), targetSuggestedAt),
+      );
+    }
+    const batchResults = await ctx.env.DB.batch(statements);
+    removed = batchResults.reduce((sum, r) => sum + (r.meta.changes ?? 0), 0);
+  }
+
+  const returnPath = jobRecord?.returnPath ?? DEFAULT_RETURN_PATHS.categories;
+  const returnUrl = makeReturnUrl(ctx.origin, returnPath);
+  const summary =
+    removed > 0
+      ? `Reverted ${removed} AI-suggested category label${removed === 1 ? "" : "s"} (batch ${targetSuggestedAt})`
+      : `No AI-suggested category labels remained to undo for batch ${targetSuggestedAt}`;
+
+  await logAgentActivity(ctx.env, {
+    userId: ctx.userId,
+    clientName: ctx.clientName,
+    tool: "undo_categories",
+    reason: effectiveReason,
+    summary,
+    mutated: removed > 0,
+  });
+
+  return okResult({
+    kind: "categories",
+    undone: removed > 0,
+    removed,
+    suggested_at: targetSuggestedAt,
+    job_id: jobRecord?.id ?? null,
+    return_url: returnUrl,
+    summary,
+    message:
+      removed > 0
+        ? `Undid ${removed} AI-suggested category label${removed === 1 ? "" : "s"}. They are back in Uncategorised.`
+        : "No AI-suggested category labels remained to undo for that batch.",
   });
 }
 
@@ -1981,14 +2320,37 @@ async function handleSaveLayout(
   }
 
   const effectiveDelimiter =
-    delimiter ?? (typeof job.payload.delimiterHint === "string" ? job.payload.delimiterHint : undefined);
+    delimiter ??
+    (typeof job.payload.delimiterHint === "string"
+      ? job.payload.delimiterHint
+      : sourceKind === "pdf"
+        ? "pdf"
+        : undefined);
   const fileName = typeof job.payload.fileName === "string" ? job.payload.fileName : "statement";
   const resolvedDateOrder = parsedDateOrder ?? savedLayout?.dateOrder;
+  const effectiveDateFormat =
+    canonicalDateFormat ??
+    (resolvedDateOrder === "ymd"
+      ? "YYYY-MM-DD"
+      : resolvedDateOrder === "mdy"
+        ? "MM/DD/YYYY"
+        : resolvedDateOrder === "dmy"
+          ? "DD.MM.YYYY"
+          : undefined);
+  const sampleRowsForPreview: string[][] = rawSampleRows.length
+    ? rawSampleRows.slice(0, 5)
+    : Array.isArray(job.payload.sampleRows)
+      ? job.payload.sampleRows
+          .filter((r): r is string[] => Array.isArray(r))
+          .slice(0, 5)
+          .map((r) => headers.map((_, idx) => String(r[idx] ?? "")))
+      : [];
+
   const resultPayload = {
     mapping: resolvedMapping,
     columnMapping: coreMapping,
     ...(effectiveDelimiter ? { delimiter: effectiveDelimiter } : {}),
-    ...(canonicalDateFormat ? { dateFormat: canonicalDateFormat, date_format: canonicalDateFormat } : {}),
+    ...(effectiveDateFormat ? { dateFormat: effectiveDateFormat, date_format: effectiveDateFormat } : {}),
     ...(resolvedDateOrder ? { dateOrder: resolvedDateOrder, date_order: resolvedDateOrder } : {}),
     ...(savedLayout ? { layoutId: savedLayout.id, layout: savedLayout } : {}),
     ...(note ? { note } : {}),
@@ -1997,7 +2359,7 @@ async function handleSaveLayout(
   };
 
   const updatedJob = await recordJobProgress(ctx.env, job.id, ctx.userId, {
-    processedDelta: 1,
+    processedDelta: job.status === "completed" ? 0 : 1,
     status: "completed",
     result: resultPayload,
   });
@@ -2005,7 +2367,7 @@ async function handleSaveLayout(
   const returnPath = updatedJob?.returnPath ?? job.returnPath ?? DEFAULT_RETURN_PATHS.columns;
   const returnUrl = makeReturnUrl(ctx.origin, returnPath);
   const mappedCount = Object.keys(resolvedMapping).length;
-  const summary = `Mapped ${mappedCount} columns for ${fileName}${canonicalDateFormat ? ` (${canonicalDateFormat})` : ""}`;
+  const summary = `Mapped ${mappedCount} columns for ${fileName}${effectiveDateFormat ? ` (${effectiveDateFormat})` : ""}`;
   const message = `All done! Column mapping sent back to Anarchist Banker — return to finish importing: ${returnUrl}`;
 
   await logAgentActivity(ctx.env, {
@@ -2029,9 +2391,12 @@ async function handleSaveLayout(
     message,
     summary,
     file_name: fileName,
+    headers,
+    sample_rows: sampleRowsForPreview,
+    available_roles: [...AVAILABLE_LAYOUT_ROLES],
     delimiter: effectiveDelimiter,
-    date_format: canonicalDateFormat,
-    date_order: parsedDateOrder ?? savedLayout?.dateOrder,
+    date_format: effectiveDateFormat,
+    date_order: resolvedDateOrder,
     mapping: resolvedMapping,
     column_mapping: coreMapping,
     layout_id: savedLayout?.id ?? null,
@@ -2089,11 +2454,70 @@ async function handleSaveRecurring(
     typicalCents?: number;
     direction?: "expense" | "income";
     detectedCadence?: string;
+    currentCategory?: string;
     amounts?: number[];
     dates?: string[];
   };
 
+  type PriorRecurringApplied = {
+    payee: string;
+    action: "track" | "ignore";
+    cadence?: "weekly" | "monthly" | "quarterly" | "yearly";
+    typical_amount?: number;
+    currency?: string;
+    category?: string;
+    note?: string;
+    plan_id?: string;
+    dismiss_id?: string;
+    first_date?: string;
+    direction?: "expense" | "income";
+  };
+
   const jobItemsByKey = new Map<string, JobRecurringItem>();
+  const priorAppliedByKey = new Map<string, PriorRecurringApplied>();
+  const completedPayeeKeys = new Set<string>();
+  const priorResultObj = jobRecord ? asObject(jobRecord.result) : {};
+
+  if (jobRecord) {
+    if (Array.isArray(jobRecord.payload.completedPayees)) {
+      for (const p of jobRecord.payload.completedPayees) {
+        if (typeof p === "string" && p.trim()) completedPayeeKeys.add(normalizePayeeKey(p));
+      }
+    }
+    if (Array.isArray(priorResultObj.applied)) {
+      for (const raw of priorResultObj.applied) {
+        const rec = asObject(raw);
+        const name = typeof rec.payee === "string" ? rec.payee.trim() : "";
+        if (!name) continue;
+        const cad = rec.cadence;
+        priorAppliedByKey.set(normalizePayeeKey(name), {
+          payee: name,
+          action: rec.action === "track" ? "track" : "ignore",
+          cadence:
+            cad === "weekly" || cad === "monthly" || cad === "quarterly" || cad === "yearly"
+              ? cad
+              : undefined,
+          typical_amount:
+            typeof rec.typical_amount === "number" && Number.isFinite(rec.typical_amount)
+              ? rec.typical_amount
+              : undefined,
+          currency: typeof rec.currency === "string" ? rec.currency.toUpperCase() : undefined,
+          category: typeof rec.category === "string" ? rec.category : undefined,
+          note: typeof rec.note === "string" ? rec.note : undefined,
+          plan_id: typeof rec.plan_id === "string" ? rec.plan_id : undefined,
+          dismiss_id: typeof rec.dismiss_id === "string" ? rec.dismiss_id : undefined,
+          first_date: typeof rec.first_date === "string" ? rec.first_date : undefined,
+          direction:
+            rec.direction === "income"
+              ? "income"
+              : rec.direction === "expense"
+                ? "expense"
+                : undefined,
+        });
+      }
+    }
+  }
+
   if (jobRecord && Array.isArray(jobRecord.payload.items)) {
     for (const rawItem of jobRecord.payload.items) {
       const rec = asObject(rawItem);
@@ -2119,6 +2543,8 @@ async function handleSaveRecurring(
         direction: rec.direction === "income" ? "income" : "expense",
         detectedCadence:
           typeof rec.detectedCadence === "string" ? rec.detectedCadence : undefined,
+        currentCategory:
+          typeof rec.currentCategory === "string" ? rec.currentCategory : undefined,
         amounts: Array.isArray(rec.amounts)
           ? rec.amounts.map((n) => Number(n)).filter((n) => Number.isFinite(n))
           : undefined,
@@ -2130,18 +2556,26 @@ async function handleSaveRecurring(
   }
 
   const needsLedgerFallback = items.some((item) => {
-    const hit = jobItemsByKey.get(normalizePayeeKey(item.payee));
-    return !hit || !hit.firstDate || !hit.currency;
+    const key = normalizePayeeKey(item.payee);
+    const hit = jobItemsByKey.get(key);
+    const prior = priorAppliedByKey.get(key);
+    return !hit && (!prior || !prior.first_date || !prior.currency || !prior.direction);
   });
 
   const coreByKey = new Map<string, ReturnType<typeof recurring>[number]>();
   const rowsByKey = new Map<string, Entry[]>();
+  const existingPlanByKey = new Map<string, Plan>();
 
   if (needsLedgerFallback) {
     const book = await loadBook(ctx.env.DB);
     const ledger = makeLedger(book);
     for (const hit of recurring(ledger, book.changes, undefined, 2)) {
       coreByKey.set(normalizePayeeKey(hit.name), hit);
+    }
+    for (const c of book.changes) {
+      if (c.type === "plan") {
+        existingPlanByKey.set(normalizePayeeKey(c.name), c);
+      }
     }
     for (const row of ledger.rows) {
       if (row.ignored || row.pair || (row.flow !== "expense" && row.flow !== "income")) continue;
@@ -2153,34 +2587,46 @@ async function handleSaveRecurring(
   }
 
   const statements: D1PreparedStatement[] = [];
-  const applied: {
-    payee: string;
-    action: "track" | "ignore";
-    cadence?: "weekly" | "monthly" | "quarterly" | "yearly";
-    typical_amount?: number;
-    currency?: string;
-    plan_id?: string;
-    dismiss_id?: string;
-  }[] = [];
+  const applied: PriorRecurringApplied[] = [];
   const rejected: { payee: string; error: string }[] = [];
   const undoRefs: { type: "plan" | "dismiss"; id: string }[] = [];
 
   for (const item of items) {
     const key = normalizePayeeKey(item.payee);
     const jobHit = jobItemsByKey.get(key);
+    const priorHit = priorAppliedByKey.get(key);
+    const existingPlan = existingPlanByKey.get(key);
     const coreHit = coreByKey.get(key);
     const ledgerRows = (rowsByKey.get(key) ?? []).slice().sort((a, b) => a.date.localeCompare(b.date));
 
-    const canonicalPayee = jobHit?.payee ?? coreHit?.name ?? (ledgerRows[0] ? entryPayee(ledgerRows[0]) : item.payee);
+    const canonicalPayee =
+      jobHit?.payee ??
+      priorHit?.payee ??
+      existingPlan?.name ??
+      coreHit?.name ??
+      (ledgerRows[0] ? entryPayee(ledgerRows[0]) : item.payee);
     const currencyRaw = item.currency?.toUpperCase();
     const currency =
       currencyRaw && /^[A-Z]{3}$/.test(currencyRaw)
         ? currencyRaw
-        : jobHit?.currency ?? coreHit?.currency ?? ledgerRows[0]?.currency ?? "CHF";
+        : jobHit?.currency ??
+          priorHit?.currency ??
+          existingPlan?.currency ??
+          coreHit?.currency ??
+          ledgerRows[0]?.currency ??
+          "CHF";
 
-    const firstDate = jobHit?.firstDate ?? coreHit?.first ?? ledgerRows[0]?.date ?? today();
+    const firstDate =
+      jobHit?.firstDate ??
+      priorHit?.first_date ??
+      existingPlan?.first ??
+      coreHit?.first ??
+      ledgerRows[0]?.date ??
+      today();
     const isIncome =
       jobHit?.direction === "income" ||
+      priorHit?.direction === "income" ||
+      (existingPlan ? existingPlan.cents > 0 : false) ||
       (coreHit ? coreHit.cents > 0 : false) ||
       (ledgerRows.length > 0 && ledgerRows[ledgerRows.length - 1].flow === "income");
 
@@ -2193,6 +2639,10 @@ async function handleSaveRecurring(
       absAmount = Math.abs(jobHit.typicalCents) / 100;
     } else if (jobHit?.amounts?.length) {
       absAmount = Math.abs(jobHit.amounts[jobHit.amounts.length - 1]);
+    } else if (priorHit?.typical_amount) {
+      absAmount = Math.abs(priorHit.typical_amount);
+    } else if (existingPlan) {
+      absAmount = Math.abs(existingPlan.cents) / 100;
     } else if (coreHit) {
       absAmount = Math.abs(coreHit.cents) / 100;
     } else if (ledgerRows.length) {
@@ -2205,11 +2655,26 @@ async function handleSaveRecurring(
         ? 100
         : -100;
 
-    // Match core/finance.ts recurring() ID derivation so dismissals hide algorithmically detected series too.
+    // Match core/finance.ts recurring() ID derivation and preserve existing plan/dismiss ID across toggles.
     const decisionId =
       jobHit?.coreRecurringId ??
+      priorHit?.plan_id ??
+      priorHit?.dismiss_id ??
+      existingPlan?.id ??
       coreHit?.id ??
       digest(JSON.stringify([normalized(canonicalPayee), currency, signedCents]));
+
+    const detected = jobHit?.detectedCadence ?? priorHit?.cadence ?? existingPlan?.frequency ?? coreHit?.frequency;
+    const validDetectedCadence: "weekly" | "monthly" | "quarterly" | "yearly" | undefined =
+      detected === "weekly" || detected === "monthly" || detected === "quarterly" || detected === "yearly"
+        ? detected
+        : undefined;
+    const resolvedCategory =
+      item.category?.trim() ||
+      jobHit?.currentCategory ||
+      priorHit?.category ||
+      ledgerRows[ledgerRows.length - 1]?.category;
+    const note = item.note?.trim() ? item.note.trim().slice(0, 380) : priorHit?.note;
 
     if (item.action === "track") {
       if (!absAmount) {
@@ -2219,14 +2684,9 @@ async function handleSaveRecurring(
         });
         continue;
       }
-      const detected = jobHit?.detectedCadence ?? coreHit?.frequency;
       const cadence: "weekly" | "monthly" | "quarterly" | "yearly" =
-        item.cadence ??
-        (detected === "weekly" || detected === "monthly" || detected === "quarterly" || detected === "yearly"
-          ? detected
-          : "monthly");
+        item.cadence ?? validDetectedCadence ?? "monthly";
 
-      const note = item.note?.trim() ? item.note.trim().slice(0, 380) : undefined;
       const planParsed = schedule.safeParse({
         type: "plan",
         id: decisionId,
@@ -2260,7 +2720,11 @@ async function handleSaveRecurring(
         cadence,
         typical_amount: Number((Math.abs(signedCents) / 100).toFixed(2)),
         currency,
+        ...(resolvedCategory ? { category: resolvedCategory } : {}),
+        ...(note ? { note } : {}),
         plan_id: planParsed.data.id,
+        first_date: firstDate,
+        direction: isIncome ? "income" : "expense",
       });
     } else {
       const dismissChange = change.parse({ type: "dismiss", id: decisionId });
@@ -2275,8 +2739,14 @@ async function handleSaveRecurring(
       applied.push({
         payee: canonicalPayee,
         action: "ignore",
+        ...(item.cadence ?? validDetectedCadence ? { cadence: item.cadence ?? validDetectedCadence } : {}),
+        ...(absAmount ? { typical_amount: Number(absAmount.toFixed(2)) } : {}),
         currency,
+        ...(resolvedCategory ? { category: resolvedCategory } : {}),
+        ...(note ? { note } : {}),
         dismiss_id: decisionId,
+        first_date: firstDate,
+        direction: isIncome ? "income" : "expense",
       });
     }
   }
@@ -2292,21 +2762,35 @@ async function handleSaveRecurring(
 
   let updatedJob: AiJobRecord | null = null;
   if (jobRecord) {
-    const priorResult = asObject(jobRecord.result);
-    const priorApplied: unknown[] = Array.isArray(priorResult.applied)
-      ? (priorResult.applied as unknown[])
-      : [];
-    const totalTracked = (Number(priorResult.tracked) || 0) + trackedCount;
-    const totalIgnored = (Number(priorResult.ignored) || 0) + ignoredCount;
+    const mergedByKey = new Map<string, PriorRecurringApplied>();
+    const order: string[] = [];
+    for (const [k, v] of priorAppliedByKey.entries()) {
+      order.push(k);
+      mergedByKey.set(k, v);
+    }
+    let newlyCompletedCount = 0;
+    for (const a of applied) {
+      const k = normalizePayeeKey(a.payee);
+      if (!completedPayeeKeys.has(k)) newlyCompletedCount++;
+      if (!mergedByKey.has(k)) order.push(k);
+      mergedByKey.set(k, a);
+    }
+    const mergedApplied = order
+      .map((k) => mergedByKey.get(k))
+      .filter((v): v is PriorRecurringApplied => Boolean(v))
+      .slice(-200);
+    const totalTracked = mergedApplied.filter((a) => a.action === "track").length;
+    const totalIgnored = mergedApplied.filter((a) => a.action === "ignore").length;
+
     updatedJob = await recordJobProgress(ctx.env, jobRecord.id, ctx.userId, {
-      processedDelta: applied.length,
+      processedDelta: newlyCompletedCount,
       completedPayees: applied.map((a) => a.payee),
       result: {
-        ...priorResult,
+        ...priorResultObj,
         lastReason: reason,
         tracked: totalTracked,
         ignored: totalIgnored,
-        applied: [...priorApplied, ...applied].slice(-200),
+        applied: mergedApplied,
       },
     });
   }
@@ -2317,6 +2801,16 @@ async function handleSaveRecurring(
   const isComplete = remainingItems === 0;
   const returnPath = updatedJob?.returnPath ?? jobRecord?.returnPath ?? DEFAULT_RETURN_PATHS.recurring;
   const returnUrl = makeReturnUrl(ctx.origin, returnPath);
+
+  const widgetItems = applied.map((a) => ({
+    payee: a.payee,
+    action: a.action,
+    ...(a.cadence ? { cadence: a.cadence } : {}),
+    ...(a.typical_amount !== undefined ? { typical_amount: a.typical_amount } : {}),
+    ...(a.currency ? { currency: a.currency } : {}),
+    ...(a.category ? { category: a.category } : {}),
+    ...(a.note ? { note: a.note } : {}),
+  }));
 
   const summary = `Tracked ${trackedCount} recurring bill${trackedCount === 1 ? "" : "s"}, ignored ${ignoredCount} candidate${ignoredCount === 1 ? "" : "s"}${remainingItems > 0 ? ` · ${remainingItems} remaining` : ""}`;
   const message = isComplete
@@ -2343,6 +2837,7 @@ async function handleSaveRecurring(
     message,
     summary,
     applied,
+    items: widgetItems,
     rejected,
     tracked_count: trackedCount,
     ignored_count: ignoredCount,
@@ -2383,6 +2878,8 @@ async function dispatchTool(
         return await handleSaveLayout(ctx, args);
       case "save_recurring":
         return await handleSaveRecurring(ctx, args);
+      case "undo_categories":
+        return await handleUndoCategories(ctx, args);
       default:
         return errorResult(
           `Unknown tool '${name}'. Available tools: ${MCP_TOOLS.map((t) => t.name).join(", ")}`,
@@ -2473,7 +2970,7 @@ async function handleRpcMessage(
               version: "1.0.0",
             },
             instructions:
-              `Use household_brief first for fast single-call financial overviews. Call review_queue before any write tool. When categorizing payees, web-search ONLY unfamiliar/cryptic merchants, cap batches at ${DEFAULT_BATCH_LIMIT}/call and ${MAX_SESSION_ITEMS}/session. Always include a concise 'reason' on write tools (apply_categories, save_layout, save_recurring) and always tell the user "All done! Return to Anarchist Banker" with the clickable return_url after writing.`,
+              `Use household_brief first for fast single-call financial overviews. Call review_queue before any write tool. When categorizing payees, web-search ONLY unfamiliar/cryptic merchants, cap batches at ${DEFAULT_BATCH_LIMIT}/call and ${MAX_SESSION_ITEMS}/session. Always include a concise 'reason' on write tools (apply_categories, save_layout, save_recurring); write tools render interactive inline review cards in MCP App hosts and category batches can be reverted with undo_categories. Always tell the user "All done! Return to Anarchist Banker" with the clickable return_url after writing.`,
           },
         },
       };
@@ -2521,6 +3018,27 @@ async function handleRpcMessage(
                       "Auto-resizing MCP App completion and batch-progress card with a clickable Return to Anarchist Banker link.",
                     mimeType: MCP_APP_MIME_TYPE,
                   },
+                  {
+                    uri: REVIEW_CATEGORIES_WIDGET_URI,
+                    name: "Anarchist Banker Review Categories",
+                    description:
+                      "Interactive MCP App card for inspecting applied expense categories, tweaking payees inline via dropdowns, saving edits, or undoing the batch directly inside chat.",
+                    mimeType: MCP_APP_MIME_TYPE,
+                  },
+                  {
+                    uri: LAYOUT_PREVIEW_WIDGET_URI,
+                    name: "Anarchist Banker Bank Format Mapping",
+                    description:
+                      "Interactive MCP App card for inspecting bank statement headers and sample rows, adjusting delimiter/date format and column roles, and updating the mapping directly inside chat.",
+                    mimeType: MCP_APP_MIME_TYPE,
+                  },
+                  {
+                    uri: RECURRING_WIDGET_URI,
+                    name: "Anarchist Banker Recurring Bills",
+                    description:
+                      "Interactive MCP App card for reviewing recurring bill candidates, toggling Track/Ignore and cadence inline, and saving changes directly inside chat.",
+                    mimeType: MCP_APP_MIME_TYPE,
+                  },
                 ],
               },
             },
@@ -2528,7 +3046,15 @@ async function handleRpcMessage(
 
     case "resources/read": {
       const uri = typeof params.uri === "string" ? params.uri : "";
-      if (uri === VIEW_WIDGET_URI) {
+      const widgetHtmlByUri: Record<string, () => string> = {
+        [VIEW_WIDGET_URI]: renderViewWidgetHtml,
+        [HANDOFF_WIDGET_URI]: renderHandoffWidgetHtml,
+        [REVIEW_CATEGORIES_WIDGET_URI]: renderReviewCategoriesWidgetHtml,
+        [LAYOUT_PREVIEW_WIDGET_URI]: renderLayoutPreviewWidgetHtml,
+        [RECURRING_WIDGET_URI]: renderRecurringWidgetHtml,
+      };
+      const renderWidget = widgetHtmlByUri[uri];
+      if (renderWidget) {
         return {
           response: isNotification
             ? null
@@ -2538,28 +3064,9 @@ async function handleRpcMessage(
                 result: {
                   contents: [
                     {
-                      uri: VIEW_WIDGET_URI,
+                      uri,
                       mimeType: MCP_APP_MIME_TYPE,
-                      text: renderViewWidgetHtml(),
-                    },
-                  ],
-                },
-              },
-        };
-      }
-      if (uri === HANDOFF_WIDGET_URI) {
-        return {
-          response: isNotification
-            ? null
-            : {
-                jsonrpc: "2.0",
-                id,
-                result: {
-                  contents: [
-                    {
-                      uri: HANDOFF_WIDGET_URI,
-                      mimeType: MCP_APP_MIME_TYPE,
-                      text: renderHandoffWidgetHtml(),
+                      text: renderWidget(),
                     },
                   ],
                 },

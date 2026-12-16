@@ -981,7 +981,7 @@ await test("OAuth 2.1 discovery, /authorize redirect and CSP, DCR + PKCE S256 (o
   assert.equal(revokedPing.status, 401);
 });
 
-await test("remote MCP server exposes initialize UI extension, all 10 tools, auto-resizing ui:// widgets, and all 6 read tools", async (t) => {
+await test("remote MCP server exposes initialize UI extension, all 11 tools, auto-resizing ui:// widgets, and all 6 read tools", async (t) => {
   const h = await createWorkerHarness(t);
   const { jar: ownerJar } = await h.registerAndSignIn({
     email: "mcp-reader@example.org",
@@ -1133,9 +1133,15 @@ await test("remote MCP server exposes initialize UI extension, all 10 tools, aut
   assert.equal(promptGet.status, 200);
   assert.ok(promptGet.rpc?.result?.messages[0]?.content.text.includes("household_brief"));
 
-  // 2. tools/list -> all 10 tools + UI widget metadata
+  // 2. tools/list -> all 11 tools + UI widget metadata
   const toolsListRes = await h.mcpRpc<{
-    tools: Array<{ name: string; _meta?: { ui?: { resourceUri?: string } } }>;
+    tools: Array<{
+      name: string;
+      _meta?: {
+        ui?: { resourceUri?: string; visibility?: string[] };
+        "ui/resourceUri"?: string;
+      };
+    }>;
   }>(accessToken, "tools/list", {}, 2, sessionId);
   assert.equal(toolsListRes.status, 200);
   const tools = toolsListRes.rpc?.result?.tools ?? [];
@@ -1151,13 +1157,28 @@ await test("remote MCP server exposes initialize UI extension, all 10 tools, aut
     "apply_categories",
     "save_layout",
     "save_recurring",
+    "undo_categories",
   ]);
-  assert.equal(tools.find((t) => t.name === "show_view")?._meta?.ui?.resourceUri, "ui://banker/view");
-  for (const writeTool of ["apply_categories", "save_layout", "save_recurring"]) {
-    assert.equal(tools.find((t) => t.name === writeTool)?._meta?.ui?.resourceUri, "ui://banker/handoff");
+  const expectedWidgetByTool: Record<string, string> = {
+    show_view: "ui://banker/view",
+    apply_categories: "ui://banker/review-categories",
+    save_layout: "ui://banker/layout-preview",
+    save_recurring: "ui://banker/recurring",
+  };
+  for (const [toolName, expectedUri] of Object.entries(expectedWidgetByTool)) {
+    const def = tools.find((t) => t.name === toolName);
+    assert.equal(def?._meta?.ui?.resourceUri, expectedUri, `${toolName} must bind _meta.ui.resourceUri`);
+    assert.equal(def?._meta?.["ui/resourceUri"], expectedUri, `${toolName} must bind _meta["ui/resourceUri"]`);
+    assert.deepEqual(def?._meta?.ui?.visibility, ["model", "app"], `${toolName} must be visible to model and app`);
   }
+  const undoDef = tools.find((t) => t.name === "undo_categories");
+  assert.deepEqual(
+    undoDef?._meta?.ui?.visibility,
+    ["model", "app"],
+    "undo_categories must declare visibility: ['model', 'app']",
+  );
 
-  // 3. resources/list & resources/read for ui://banker/view and ui://banker/handoff
+  // 3. resources/list & resources/read for all 5 ui:// MCP App widgets
   const resList = await h.mcpRpc<{ resources: Array<{ uri: string; mimeType: string }> }>(
     accessToken,
     "resources/list",
@@ -1170,13 +1191,27 @@ await test("remote MCP server exposes initialize UI extension, all 10 tools, aut
     [
       ["ui://banker/view", "text/html;profile=mcp-app"],
       ["ui://banker/handoff", "text/html;profile=mcp-app"],
+      ["ui://banker/review-categories", "text/html;profile=mcp-app"],
+      ["ui://banker/layout-preview", "text/html;profile=mcp-app"],
+      ["ui://banker/recurring", "text/html;profile=mcp-app"],
     ],
   );
 
   type ResourceReadResult = {
     contents: Array<{ uri: string; mimeType: string; text: string }>;
   };
-  for (const uri of ["ui://banker/view", "ui://banker/handoff"]) {
+  const interactiveWidgets = new Set([
+    "ui://banker/review-categories",
+    "ui://banker/layout-preview",
+    "ui://banker/recurring",
+  ]);
+  for (const uri of [
+    "ui://banker/view",
+    "ui://banker/handoff",
+    "ui://banker/review-categories",
+    "ui://banker/layout-preview",
+    "ui://banker/recurring",
+  ]) {
     const readRes: { status: number; headers: WorkerResponse["headers"]; rpc: JsonRpcResult<ResourceReadResult> | null } =
       await h.mcpRpc<ResourceReadResult>(accessToken, "resources/read", { uri }, 4, sessionId);
     assert.equal(readRes.status, 200);
@@ -1186,6 +1221,10 @@ await test("remote MCP server exposes initialize UI extension, all 10 tools, aut
     assert.ok(item?.text.includes("ResizeObserver"), `${uri} must include ResizeObserver`);
     assert.ok(item?.text.includes("ui/notifications/size-changed"), `${uri} must post ui/notifications/size-changed`);
     assert.ok(item?.text.includes("ui/initialize"), `${uri} must perform SEP-1865 ui/initialize handshake`);
+    if (interactiveWidgets.has(uri)) {
+      assert.ok(item?.text.includes("tools/call"), `${uri} must support interactive tools/call RPC`);
+      assert.ok(item?.text.includes("ui/open-link"), `${uri} must support SEP-1865 ui/open-link`);
+    }
   }
 
   // 4. All 6 read tools
@@ -1671,4 +1710,480 @@ await test("live household RBAC revocation immediately blocks a removed member's
   const ownerCheck = await h.mcpTool(ownerOAuth.accessToken, "banker_open");
   assert.equal(ownerCheck.status, 200);
   assert.equal(ownerCheck.structured.role, "owner");
+});
+
+await test("interactive MCP App write tools: inline category edits, manual-label protection, undo_categories, layout re-save, and recurring swaps", async (t) => {
+  const h = await createWorkerHarness(t);
+  const { jar: ownerJar } = await h.registerAndSignIn({
+    email: "apps-owner@example.org",
+    name: "Apps Owner",
+    password: "apps-owner-password-1234",
+  });
+  const { accessToken } = await h.completeOAuthFlow({
+    jar: ownerJar,
+    clientName: "Claude Desktop",
+  });
+
+  // --- 1. apply_categories enriched payload, inline edit upsert, manual-label protection, and undo_categories ---
+  assert.equal(
+    (
+      await h.req("/api/import", {
+        jar: ownerJar,
+        json: {
+          filename: "inline-cat-2026.csv",
+          statement: {
+            account: "Swisscard",
+            kind: "card",
+            currency: "CHF",
+            entries: [
+              { date: "2026-03-02", cents: -4200, description: "Migros Inline", flow: "expense", category: "Uncategorised" },
+              { date: "2026-03-04", cents: -3100, description: "Migros Inline", flow: "expense", category: "Uncategorised" },
+              { date: "2026-03-06", cents: -5500, description: "SBB Inline", flow: "expense", category: "Uncategorised" },
+              { date: "2026-03-08", cents: -2900, description: "Later Manual Payee", flow: "expense", category: "Uncategorised" },
+              { date: "2026-03-10", cents: -8800, description: "Batch Two Payee", flow: "expense", category: "Uncategorised" },
+              { date: "2026-03-12", cents: -1950, description: "Pre Manual Payee", flow: "expense", category: "Uncategorised" },
+            ],
+          },
+        },
+      })
+    ).status,
+    200,
+  );
+
+  // Place a manual (non-suggested) label on "Pre Manual Payee" BEFORE job creation
+  const initialBook = await (await h.req("/api/book", { jar: ownerJar })).json<Book>();
+  const initialLedger = makeLedger(initialBook);
+  const preManualEntry = initialLedger.rows.find((r) => r.description === "Pre Manual Payee");
+  const laterManualEntry = initialLedger.rows.find((r) => r.description === "Later Manual Payee");
+  assert.ok(preManualEntry && laterManualEntry);
+
+  assert.equal(
+    (
+      await h.req("/api/change", {
+        jar: ownerJar,
+        json: { type: "label", flow: "expense", id: preManualEntry.id, category: "Shopping" },
+      })
+    ).status,
+    200,
+  );
+
+  // Create categories ai_job (4 remaining uncategorized payees)
+  const catJobRes = await h.req("/api/ai/jobs", {
+    jar: ownerJar,
+    json: { kind: "categories", returnPath: "/#/review" },
+  });
+  assert.equal(catJobRes.status, 201);
+  const catJob = await catJobRes.json<AiJobRecord>();
+  assert.equal(catJob.totalItems, 4);
+
+  // Manually label "Later Manual Payee" AFTER job creation so fast-path SQL ON CONFLICT protection is tested too
+  assert.equal(
+    (
+      await h.req("/api/change", {
+        jar: ownerJar,
+        json: { type: "label", flow: "expense", id: laterManualEntry.id, category: "Health" },
+      })
+    ).status,
+    200,
+  );
+
+  // Apply Batch 1 (2 uncategorized payees + 1 now-manually-labeled payee in job fast-path)
+  const applyBatch1 = await h.mcpTool(accessToken, "apply_categories", {
+    job_id: catJob.id,
+    reason: "Initial batch 1 classification for inline review",
+    items: [
+      { payee: "Migros Inline", category: "Groceries", confidence: "high", web_search_used: true, note: "Swiss grocer" },
+      { payee: "SBB Inline", category: "Transport", confidence: "high" },
+      { payee: "Later Manual Payee", category: "Dining", confidence: "medium" },
+    ],
+  });
+  assert.equal(applyBatch1.status, 200);
+  assert.equal(applyBatch1.result?.isError, undefined);
+  assert.equal(applyBatch1.structured.undo_available, true);
+  assert.equal(applyBatch1.structured.processed_items, 3);
+  assert.equal(applyBatch1.structured.remaining_items, 1);
+  // Only the 3 uncategorized entries (2 Migros + 1 SBB) should be written; Later Manual Payee must NOT be overwritten
+  assert.equal(applyBatch1.structured.entries_updated, 3);
+  const batch1SuggestedAt = applyBatch1.structured.suggested_at as number;
+  assert.ok(typeof batch1SuggestedAt === "number" && batch1SuggestedAt > 0);
+
+  const appliedItems1 = applyBatch1.structured.applied_items as Array<{
+    payee: string;
+    category: string;
+    web_search_used: boolean;
+    count: number;
+    total_chf?: string;
+    note?: string;
+  }>;
+  assert.ok(Array.isArray(appliedItems1) && appliedItems1.length === 3);
+  const migrosApplied = appliedItems1.find((i) => i.payee === "Migros Inline");
+  assert.equal(migrosApplied?.category, "Groceries");
+  assert.equal(migrosApplied?.web_search_used, true);
+  assert.equal(migrosApplied?.count, 2);
+  assert.equal(migrosApplied?.total_chf, "CHF 73.00");
+  assert.equal(migrosApplied?.note, "Swiss grocer");
+
+  const availableCats = applyBatch1.structured.available_categories as string[];
+  assert.ok(Array.isArray(availableCats) && availableCats.includes("Groceries") && availableCats.includes("Dining"));
+
+  // Confirm manual labels remained untouched after fast-path batch 1
+  const bookAfterBatch1 = await (await h.req("/api/book", { jar: ownerJar })).json<Book>();
+  const ledgerAfterBatch1 = makeLedger(bookAfterBatch1);
+  const preRow1 = ledgerAfterBatch1.rows.find((r) => r.id === preManualEntry.id);
+  const laterRow1 = ledgerAfterBatch1.rows.find((r) => r.id === laterManualEntry.id);
+  assert.equal(preRow1?.category, "Shopping");
+  assert.ok(!preRow1?.suggested);
+  assert.equal(laterRow1?.category, "Health");
+  assert.ok(!laterRow1?.suggested);
+
+  // Small pause so any mistakenly newly minted timestamp would differ from batch1SuggestedAt
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Inline edit upsert: change "Migros Inline" from Groceries -> Dining via apply_categories
+  const inlineEdit = await h.mcpTool(accessToken, "apply_categories", {
+    job_id: catJob.id,
+    reason: "User edited category inline in MCP App",
+    items: [{ payee: "Migros Inline", category: "Dining", web_search_used: true, note: "Swiss grocer" }],
+  });
+  assert.equal(inlineEdit.status, 200);
+  assert.equal(inlineEdit.result?.isError, undefined);
+  assert.equal(
+    inlineEdit.structured.suggested_at,
+    batch1SuggestedAt,
+    "Inline edit upsert must preserve original batch suggested_at",
+  );
+  assert.equal(
+    inlineEdit.structured.processed_items,
+    3,
+    "Inline edit must NOT inflate processed_items",
+  );
+  assert.equal(inlineEdit.structured.remaining_items, 1);
+  assert.equal(inlineEdit.structured.entries_updated, 2);
+
+  // Attempt to inline-edit a manually labeled payee -> must be rejected and NOT overwrite manual label
+  const editManualAttempt = await h.mcpTool(accessToken, "apply_categories", {
+    job_id: catJob.id,
+    reason: "Attempt to overwrite manual label inline",
+    items: [{ payee: "Pre Manual Payee", category: "Dining" }],
+  });
+  assert.equal(editManualAttempt.result?.isError, true);
+
+  const bookAfterInlineEdit = await (await h.req("/api/book", { jar: ownerJar })).json<Book>();
+  const ledgerAfterInlineEdit = makeLedger(bookAfterInlineEdit);
+  const migrosRows = ledgerAfterInlineEdit.rows.filter((r) => r.description === "Migros Inline");
+  assert.equal(migrosRows.length, 2);
+  assert.ok(migrosRows.every((r) => r.category === "Dining" && r.suggested === true));
+  const migrosLabels = bookAfterInlineEdit.changes.filter(
+    (c) => c.type === "label" && migrosRows.some((r) => r.id === c.id),
+  );
+  assert.equal(migrosLabels.length, 2);
+  assert.ok(
+    migrosLabels.every((c) => c.type === "label" && c.suggested && c.suggestedAt === batch1SuggestedAt),
+    "Updated inline labels must retain batch1SuggestedAt in D1",
+  );
+  assert.equal(ledgerAfterInlineEdit.rows.find((r) => r.id === preManualEntry.id)?.category, "Shopping");
+
+  // Apply Batch 2 ("Batch Two Payee" -> Utilities) so we have two distinct MCP batches
+  await new Promise((r) => setTimeout(r, 15));
+  const applyBatch2 = await h.mcpTool(accessToken, "apply_categories", {
+    job_id: catJob.id,
+    reason: "Batch 2 categorization",
+    items: [{ payee: "Batch Two Payee", category: "Utilities", confidence: "high" }],
+  });
+  assert.equal(applyBatch2.status, 200);
+  assert.equal(applyBatch2.result?.isError, undefined);
+  assert.equal(applyBatch2.structured.status, "completed");
+  const batch2SuggestedAt = applyBatch2.structured.suggested_at as number;
+  assert.ok(batch2SuggestedAt > batch1SuggestedAt);
+
+  // Undo Batch 1 explicitly via undo_categories(suggested_at=batch1SuggestedAt):
+  // reverts both inline-edited Migros (2 rows) + SBB (1 row), leaves manual labels & Batch 2 untouched!
+  const undoReason1 = "Undo batch 1 from review-categories widget";
+  const undo1 = await h.mcpTool(accessToken, "undo_categories", {
+    suggested_at: batch1SuggestedAt,
+    job_id: catJob.id,
+    reason: undoReason1,
+  });
+  assert.equal(undo1.status, 200);
+  assert.equal(undo1.result?.isError, undefined);
+  assert.equal(undo1.structured.undone, true);
+  assert.equal(undo1.structured.removed, 3);
+  assert.equal(undo1.structured.suggested_at, batch1SuggestedAt);
+
+  const bookAfterUndo1 = await (await h.req("/api/book", { jar: ownerJar })).json<Book>();
+  const ledgerAfterUndo1 = makeLedger(bookAfterUndo1);
+  assert.ok(
+    ledgerAfterUndo1.rows
+      .filter((r) => r.description === "Migros Inline" || r.description === "SBB Inline")
+      .every((r) => r.category === "Uncategorised"),
+    "All Batch 1 entries (including inline-edited Migros) must revert to Uncategorised",
+  );
+  assert.equal(ledgerAfterUndo1.rows.find((r) => r.description === "Batch Two Payee")?.category, "Utilities");
+  assert.equal(ledgerAfterUndo1.rows.find((r) => r.id === preManualEntry.id)?.category, "Shopping");
+  assert.equal(ledgerAfterUndo1.rows.find((r) => r.id === laterManualEntry.id)?.category, "Health");
+
+  // Undo latest remaining MCP batch via undo_categories WITHOUT suggested_at (job is completed -> falls back to MAX(suggestedAt))
+  const undoReason2 = "Undo latest MCP batch automatically";
+  const undo2 = await h.mcpTool(accessToken, "undo_categories", { reason: undoReason2 });
+  assert.equal(undo2.status, 200);
+  assert.equal(undo2.result?.isError, undefined);
+  assert.equal(undo2.structured.undone, true);
+  assert.equal(undo2.structured.removed, 1);
+  assert.equal(undo2.structured.suggested_at, batch2SuggestedAt);
+
+  const bookAfterUndo2 = await (await h.req("/api/book", { jar: ownerJar })).json<Book>();
+  const ledgerAfterUndo2 = makeLedger(bookAfterUndo2);
+  assert.equal(ledgerAfterUndo2.rows.find((r) => r.description === "Batch Two Payee")?.category, "Uncategorised");
+  assert.equal(ledgerAfterUndo2.rows.find((r) => r.id === preManualEntry.id)?.category, "Shopping");
+  assert.equal(ledgerAfterUndo2.rows.find((r) => r.id === laterManualEntry.id)?.category, "Health");
+
+  // --- 2. save_layout enriched payload + inline update re-save cleanly ---
+  const headers = ["Buchungsdatum", "Valuta", "Buchungstext", "Belastung", "Gutschrift", "Saldo"];
+  const sampleRows = [
+    ["15.03.2026", "15.03.2026", "Migros Zurich", "45.20", "", "1200.00"],
+    ["18.03.2026", "18.03.2026", "Salary ACME", "", "5000.00", "6200.00"],
+  ];
+  const colJobRes = await h.req("/api/ai/jobs", {
+    jar: ownerJar,
+    json: {
+      kind: "columns",
+      returnPath: "/#/files",
+      payload: { fileName: "helvetia-inline.csv", headers, sampleRows, delimiterHint: ";" },
+    },
+  });
+  assert.equal(colJobRes.status, 201);
+  const colJob = await colJobRes.json<AiJobRecord>();
+
+  const firstLayout = await h.mcpTool(accessToken, "save_layout", {
+    job_id: colJob.id,
+    reason: "Initial Helvetia CSV layout",
+    delimiter: ";",
+    date_format: "DD.MM.YYYY",
+    mapping: {
+      date: "Buchungsdatum",
+      description: "Buchungstext",
+      debit: "Belastung",
+      credit: "Gutschrift",
+      balance: "Saldo",
+    },
+  });
+  assert.equal(firstLayout.status, 200);
+  assert.equal(firstLayout.result?.isError, undefined);
+  assert.deepEqual(firstLayout.structured.headers, headers);
+  assert.deepEqual(firstLayout.structured.sample_rows, sampleRows);
+  assert.deepEqual(firstLayout.structured.available_roles, [
+    "skip",
+    "date",
+    "description",
+    "amount",
+    "debit",
+    "credit",
+    "currency",
+    "balance",
+  ]);
+  assert.equal(firstLayout.structured.delimiter, ";");
+  assert.equal(firstLayout.structured.date_format, "DD.MM.YYYY");
+
+  // Inline update re-saving the already-completed layout job with new column + date format + delimiter
+  const updatedLayout = await h.mcpTool(accessToken, "save_layout", {
+    job_id: colJob.id,
+    reason: "User updated column mapping inline in MCP App",
+    delimiter: ",",
+    date_format: "YYYY-MM-DD",
+    mapping: {
+      date: "Valuta",
+      description: "Buchungstext",
+      debit: "Belastung",
+      credit: "Gutschrift",
+      balance: "Saldo",
+    },
+  });
+  assert.equal(updatedLayout.status, 200);
+  assert.equal(updatedLayout.result?.isError, undefined);
+  assert.equal(updatedLayout.structured.saved, true);
+  assert.equal(updatedLayout.structured.status, "completed");
+  assert.equal(updatedLayout.structured.processed_items, 1);
+  assert.equal(updatedLayout.structured.remaining_items, 0);
+  assert.equal(updatedLayout.structured.delimiter, ",");
+  assert.equal(updatedLayout.structured.date_format, "YYYY-MM-DD");
+  assert.equal(updatedLayout.structured.date_order, "ymd");
+  assert.deepEqual(updatedLayout.structured.mapping, {
+    date: "Valuta",
+    description: "Buchungstext",
+    debit: "Belastung",
+    credit: "Gutschrift",
+    balance: "Saldo",
+  });
+  const colJobAfterUpdate = await (await h.req(`/api/ai/jobs/${colJob.id}`, { jar: ownerJar })).json<AiJobRecord>();
+  assert.equal(colJobAfterUpdate.status, "completed");
+  assert.equal(colJobAfterUpdate.processedItems, 1);
+  const colJobResult = colJobAfterUpdate.result as { columnMapping: Record<string, number>; dateOrder: string };
+  assert.equal(colJobResult.columnMapping.Date, 1);
+  assert.equal(colJobResult.dateOrder, "ymd");
+
+  // --- 3. save_recurring enriched payload + inline track <-> ignore swaps without duplicate decisions ---
+  assert.equal(
+    (
+      await h.req("/api/import", {
+        jar: ownerJar,
+        json: {
+          filename: "inline-rec-2026.csv",
+          statement: {
+            account: "UBS Checking",
+            kind: "bank",
+            currency: "CHF",
+            entries: [
+              { date: "2026-01-05", cents: -6900, description: "Swisscom Fiber", flow: "expense", category: "Utilities" },
+              { date: "2026-02-05", cents: -6900, description: "Swisscom Fiber", flow: "expense", category: "Utilities" },
+              { date: "2026-03-05", cents: -6900, description: "Swisscom Fiber", flow: "expense", category: "Utilities" },
+              { date: "2026-01-12", cents: -1450, description: "Coop Pronto", flow: "expense", category: "Groceries" },
+              { date: "2026-02-09", cents: -2890, description: "Coop Pronto", flow: "expense", category: "Groceries" },
+              { date: "2026-03-19", cents: -3140, description: "Coop Pronto", flow: "expense", category: "Groceries" },
+              { date: "2026-01-25", cents: 500000, description: "ACME Payroll", flow: "income", category: "Salary" },
+              { date: "2026-02-25", cents: 500000, description: "ACME Payroll", flow: "income", category: "Salary" },
+              { date: "2026-03-25", cents: 500000, description: "ACME Payroll", flow: "income", category: "Salary" },
+            ],
+          },
+        },
+      })
+    ).status,
+    200,
+  );
+
+  const recJobRes = await h.req("/api/ai/jobs", {
+    jar: ownerJar,
+    json: { kind: "recurring", returnPath: "/#/plan" },
+  });
+  assert.equal(recJobRes.status, 201);
+  const recJob = await recJobRes.json<AiJobRecord>();
+  assert.equal(recJob.totalItems, 3);
+
+  const recInitial = await h.mcpTool(accessToken, "save_recurring", {
+    job_id: recJob.id,
+    reason: "Initial recurring classification",
+    items: [
+      {
+        payee: "Swisscom Fiber",
+        action: "track",
+        cadence: "monthly",
+        typical_amount: 69,
+        currency: "CHF",
+        category: "Utilities",
+        note: "Fixed ISP fiber bill",
+      },
+      {
+        payee: "Coop Pronto",
+        action: "ignore",
+        note: "Variable convenience store",
+      },
+      {
+        payee: "ACME Payroll",
+        action: "track",
+        cadence: "monthly",
+        typical_amount: 5000,
+        currency: "CHF",
+        category: "Salary",
+      },
+    ],
+  });
+  assert.equal(recInitial.status, 200);
+  assert.equal(recInitial.result?.isError, undefined);
+  const recItems = recInitial.structured.items as Array<{
+    payee: string;
+    action: string;
+    cadence?: string;
+    typical_amount?: number;
+    currency?: string;
+    category?: string;
+    note?: string;
+  }>;
+  assert.equal(recItems.length, 3);
+  const swisscomItem = recItems.find((i) => i.payee === "Swisscom Fiber");
+  const coopItem = recItems.find((i) => i.payee === "Coop Pronto");
+  assert.deepEqual(swisscomItem, {
+    payee: "Swisscom Fiber",
+    action: "track",
+    cadence: "monthly",
+    typical_amount: 69,
+    currency: "CHF",
+    category: "Utilities",
+    note: "Fixed ISP fiber bill",
+  });
+  assert.equal(coopItem?.action, "ignore");
+  assert.equal(coopItem?.typical_amount, 31.4);
+  assert.equal(coopItem?.currency, "CHF");
+  assert.equal(coopItem?.category, "Groceries");
+  assert.equal(coopItem?.note, "Variable convenience store");
+
+  const bookRec1 = await (await h.req("/api/book", { jar: ownerJar })).json<Book>();
+  const plans1 = bookRec1.changes.filter((c) => c.type === "plan");
+  const dismisses1 = bookRec1.changes.filter((c) => c.type === "dismiss");
+  assert.equal(plans1.length, 2);
+  assert.equal(dismisses1.length, 1);
+  const swisscomPlan1 = plans1.find((c) => c.type === "plan" && c.name === "Swisscom Fiber");
+  const payrollPlan1 = plans1.find((c) => c.type === "plan" && c.name === "ACME Payroll");
+  assert.ok(swisscomPlan1 && payrollPlan1 && payrollPlan1.type === "plan" && payrollPlan1.cents === 500000);
+
+  // Swap track <-> ignore inline: Swisscom -> ignore, Coop Pronto -> track (weekly), ACME Payroll -> ignore
+  const recSwap = await h.mcpTool(accessToken, "save_recurring", {
+    job_id: recJob.id,
+    reason: "User updated recurring bills inline in MCP App",
+    items: [
+      { payee: "Swisscom Fiber", action: "ignore", currency: "CHF", typical_amount: 69, note: "Fixed ISP fiber bill" },
+      {
+        payee: "Coop Pronto",
+        action: "track",
+        cadence: "weekly",
+        typical_amount: 31.4,
+        currency: "CHF",
+        category: "Groceries",
+        note: "Variable convenience store",
+      },
+      { payee: "ACME Payroll", action: "ignore", currency: "CHF", typical_amount: 5000 },
+    ],
+  });
+  assert.equal(recSwap.status, 200);
+  assert.equal(recSwap.result?.isError, undefined);
+  assert.equal(recSwap.structured.processed_items, 3);
+  assert.equal(recSwap.structured.remaining_items, 0);
+
+  const bookRec2 = await (await h.req("/api/book", { jar: ownerJar })).json<Book>();
+  const plans2 = bookRec2.changes.filter((c) => c.type === "plan");
+  const dismisses2 = bookRec2.changes.filter((c) => c.type === "dismiss");
+  assert.equal(plans2.length, 1, "Swapping track<->ignore must leave exactly 1 plan decision (no duplicates)");
+  assert.equal(dismisses2.length, 2, "Swapping track<->ignore must leave exactly 2 dismiss decisions (no duplicates)");
+  assert.equal(plans2[0].type === "plan" && plans2[0].name, "Coop Pronto");
+  assert.equal(plans2[0].type === "plan" && plans2[0].frequency, "weekly");
+  assert.equal(plans2[0].type === "plan" && plans2[0].cents, -3140);
+  assert.ok(dismisses2.some((d) => d.id === swisscomPlan1.id), "Dismiss decision must reuse prior Swisscom decisionId");
+  assert.ok(dismisses2.some((d) => d.id === payrollPlan1.id), "Dismiss decision must reuse prior ACME Payroll decisionId");
+  assert.equal(plans2[0].id, dismisses1[0].id, "Plan decision must reuse prior Coop Pronto decisionId");
+
+  // Swap back once more to confirm repeated toggles remain duplicate-free AND preserve positive income sign
+  const recSwapBack = await h.mcpTool(accessToken, "save_recurring", {
+    job_id: recJob.id,
+    reason: "User reverted recurring toggle inline in MCP App",
+    items: [
+      { payee: "Swisscom Fiber", action: "track", cadence: "quarterly", typical_amount: 69, currency: "CHF" },
+      { payee: "Coop Pronto", action: "ignore", currency: "CHF" },
+      { payee: "ACME Payroll", action: "track", cadence: "monthly", typical_amount: 5000, currency: "CHF" },
+    ],
+  });
+  assert.equal(recSwapBack.status, 200);
+  assert.equal(recSwapBack.result?.isError, undefined);
+  const bookRec3 = await (await h.req("/api/book", { jar: ownerJar })).json<Book>();
+  const plans3 = bookRec3.changes.filter((c) => c.type === "plan");
+  assert.equal(plans3.length, 2);
+  assert.equal(bookRec3.changes.filter((c) => c.type === "dismiss").length, 1);
+  const finalSwisscom = plans3.find((c) => c.type === "plan" && c.name === "Swisscom Fiber");
+  const finalPayroll = plans3.find((c) => c.type === "plan" && c.name === "ACME Payroll");
+  assert.ok(finalSwisscom && finalSwisscom.type === "plan" && finalSwisscom.frequency === "quarterly" && finalSwisscom.cents === -6900);
+  assert.ok(finalPayroll && finalPayroll.type === "plan" && finalPayroll.cents === 500000, "Income recurring schedule must keep positive cents across inline toggles");
+
+  // --- 4. Verify undo_categories and inline edits logged to /api/agent-activity ---
+  const activity = await (await h.req("/api/agent-activity", { jar: ownerJar })).json<AgentActivityItem[]>();
+  const undoLogs = activity.filter((a) => a.tool === "undo_categories");
+  assert.equal(undoLogs.length, 2, "Both undo_categories calls must be logged to agent_activity");
+  assert.ok(undoLogs.some((a) => a.reason === undoReason1 && a.mutated === true));
+  assert.ok(undoLogs.some((a) => a.reason === undoReason2 && a.mutated === true));
 });
